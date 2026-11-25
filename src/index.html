@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nyxwave</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="top" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region>
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff4fb0"/><stop offset="1" stop-color="#ffb04f"/></linearGradient></defs><path d="M4 18c3 0 3-6 6-6s3 9 6 9 3-12 6-12 3 9 6 9" fill="none" stroke="url(#lg)" stroke-width="2.8" stroke-linecap="round"/></svg>
+      <span>Nyxwave</span>
+    </div>
+    <div class="transport">
+      <button id="play" class="play" aria-label="Çal / durdur (Boşluk)" title="Çal / durdur (Boşluk)"></button>
+      <button id="capture" class="chip" aria-pressed="false" title="Çalarken bastığın tuşları notaya yazar (Ctrl+R)"><span class="dot"></span>Yakala</button>
+    </div>
+    <div class="fields">
+      <label class="field" title="Dakikadaki vuruş">Tempo <input id="bpm" type="number" min="50" max="200" step="1"></label>
+      <label class="field">Ton <select id="key" aria-label="Ton"></select><select id="scale" aria-label="Gam"></select></label>
+      <select id="bars" aria-label="Şarkı uzunluğu"><option value="4">4 ölçü</option><option value="8">8 ölçü</option><option value="16">16 ölçü</option></select>
+    </div>
+    <div class="grow" data-tauri-drag-region></div>
+    <canvas id="meter" class="meter" width="120" height="16" aria-hidden="true"></canvas>
+    <button id="filebtn" class="ghost" aria-haspopup="menu">Dosya</button>
+    <button id="export" class="primary" title="Şarkıyı WAV olarak dışa aktar (Ctrl+E)">WAV al</button>
+    <button id="settingsbtn" class="ib big" aria-label="Ayarlar" title="Ayarlar: tuş atama, görünüm">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+    </button>
+    <div class="win" id="win">
+      <button data-w="min" aria-label="Küçült"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+      <button data-w="max" aria-label="Büyüt"><svg viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7"/></svg></button>
+      <button data-w="close" class="close" aria-label="Kapat"><svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6"/></svg></button>
+    </div>
+  </header>
+
+  <div class="work">
+    <div class="dock" id="dockL" aria-label="Sol paneller"></div>
+    <div class="split v" data-split="l" role="separator" aria-label="Sol panel genişliği"></div>
+    <main class="stage">
+      <div class="rolltools">
+        <div class="seg" id="mode" role="radiogroup" aria-label="Çalma modu">
+          <button data-v="free" title="Tüm notalar çalar">Serbest</button>
+          <button data-v="scale" title="Gam dışı tuşlar en yakın doğru notaya kayar: yanlış nota yok">Gamda kal</button>
+          <button data-v="chord" title="Her tuş bir akor çalar">Akor</button>
+        </div>
+        <div class="seg" id="len" role="radiogroup" aria-label="Çizilen nota uzunluğu">
+          <button data-v="1" title="On altılık">1/16</button><button data-v="2" title="Sekizlik">1/8</button><button data-v="4" title="Dörtlük">1/4</button><button data-v="8" title="İkilik">1/2</button><button data-v="16" title="Tam ölçü">1</button>
+        </div>
+        <div class="grow"></div>
+        <div class="views">
+          <button id="flow" class="chip sm" aria-pressed="true" title="Notaları akan çizgiler olarak göster">Akış</button>
+          <button id="grid" class="chip sm" aria-pressed="false" title="Arka plandaki ızgara çizgileri">Izgara</button>
+          <button id="follow" class="chip sm" aria-pressed="true" title="Çalarken ekran kayar">Takip</button>
+          <button id="fit" class="chip sm" title="Tüm notaları ekrana sığdır">Sığdır</button>
+          <span class="help" tabindex="0" title="Boş yere tıkla: nota ekle&#10;Sürükle: taşı · kenarından: uzat&#10;Sağ tık veya çift tık: sil&#10;Akor satırı: akoru değiştir · Ölçü numarası: oradan çal&#10;Tekerlek: yukarı/aşağı · Shift+tekerlek: sağa/sola&#10;Ctrl+tekerlek: yatay yakınlaştır · Alt+tekerlek: dikey yakınlaştır">?</span>
+        </div>
+      </div>
+      <div class="rollwrap">
+        <canvas id="roll" aria-label="Nota alanı"></canvas>
+        <div class="bigchord" id="bigchord" aria-live="polite"><b></b><small></small></div>
+      </div>
+      <div class="split h" data-split="p" role="separator" aria-label="Klavye yüksekliği"></div>
+      <div class="pianobar">
+        <div class="oct" title="Klavye oktavı (↑ / ↓)"><button id="octdn" aria-label="Oktav aşağı">−</button><span id="oct"></span><button id="octup" aria-label="Oktav yukarı">+</button></div>
+        <span class="hint" id="keyhint"></span>
+        <button id="keysbtn" class="linkbtn">Tuşları düzenle</button>
+      </div>
+      <div class="piano" id="piano" aria-label="Klavye"></div>
+    </main>
+    <div class="split v" data-split="r" role="separator" aria-label="Sağ panel genişliği"></div>
+    <div class="dock" id="dockR" aria-label="Sağ paneller"></div>
+  </div>
+
+  <div class="popover" id="popover" hidden></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="main.js"></script>
+</body>
+</html>

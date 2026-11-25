@@ -1,0 +1,34 @@
+# Nyxwave
+
+A small synthwave music maker for Windows. Draw or play simple melodies, drop in chords, beats and your own sounds, and watch every voice flow across the screen as a glowing line. Made for people who find FL Studio too much.
+
+**Download:** [Nyxwave.exe](https://github.com/Loseless02/Nyxwave/releases/latest): a single portable exe for Windows 10/11 (it uses the built-in WebView2). Nothing to install.
+
+## What it does
+
+- **Flow view.** Notes play as lines that bend into the next chord and leave a fading trail behind the playhead, with the current chord name on screen. The grid can be switched off for a clean, dark background, and a classic note-block editor is one click away.
+- **Play it live, or draw it first.** Your computer keyboard plays a piano laid out like a real one: white keys on `A…İ` continuing on `Z…`, black keys on `W E T Y U O P Ü` (Turkish Q). `↑` and `↓` change the octave, and numpad `1–6` are drum pads. You can also click the on-screen piano or plug in a MIDI keyboard. With **Yakala** (capture) on, whatever you play while the song runs is written into the roll.
+- **No wrong notes.** "Gamda kal" snaps every key to the song's scale. "Akor" mode plays a whole chord per key.
+- **Instant songs.** Pick a chord progression and the pads, bass, arpeggio and drums fill in, in a calm, driving or fast style. "Melodi fikri" writes a melody idea over it. Change any bar's chord from the chord strip.
+- **Sounds.** 15 built-in synths (leads, supersaw pads, basses, plucks, FM bells, electric piano) and three synthesised drum kits, including the 80s gated snare.
+- **Your own sounds.** Import any audio file (WAV, MP3, OGG, FLAC…) and play it pitched across the keyboard on the Sample channel, put it in place of a drum sound, or trigger it from any key. Drag files onto the window to add them; they are kept between sessions.
+- **Effects on every channel:** tone, resonance, drive, lo-fi, chorus, room or hall reverb, and a synced echo. Synth channels also get attack and release. Each drum sound has its own level, pitch and length.
+- **3D / 8D sound.** Drag each channel around a virtual head to choose where it comes from (front, back, left, right, above or below), or let it orbit you. HRTF spatial audio, best with headphones.
+- **Voice.** Record your voice over the song, clean it up, and add pitch, radio, robot or doubled character, plus the channel's reverb and echo.
+- **Master:** pump (sidechain), tape warmth, and a "slowed + reverb" speed control.
+- **Your layout.** Drag panels between the left and right docks, resize or collapse them, or pop any panel out into its own window. All keys can be reassigned on an interactive Turkish keyboard in Settings.
+- **Export** the song (or just the vocal) as WAV, and save projects as `.nyx` files. Imported sounds stay in the app's library and are not stored inside `.nyx` files.
+
+Light by design: no samples are bundled, everything is synthesised with Web Audio, and the audio engine sleeps after 20 seconds of silence.
+
+## Build
+
+Requires Rust and Node.
+
+```
+npm install
+npm run build        # portable exe: src-tauri/target/release/nyxwave.exe
+npm run installer    # NSIS installer
+```
+
+Stack: Tauri 2 (Rust) with a framework-free HTML/CSS/JS front end.
