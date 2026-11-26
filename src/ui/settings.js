@@ -97,7 +97,7 @@ export class Settings {
       h('p', { class: 'muted' }, 'Yeşil tuşlar bir şeye atanmış. Bir tuşa tıkla ya da klavyende ona bas, sonra aşağıdan ne yapacağını seç. Nota tuşları bulunduğun oktava göredir (↑ / ↓ ile değişir).'),
       h('div', { class: 'kboard' }, h('div', { class: 'kmain' }, rows), h('div', { class: 'kside' }, arrows), pad),
       h('div', { class: 'klegend' },
-        h('span', { class: 'lg k-note' }, 'Nota'), h('span', { class: 'lg k-drum' }, 'Davul'), h('span', { class: 'lg k-smp' }, 'Ses'), h('span', { class: 'lg k-act' }, 'Komut'), h('span', { class: 'lg res' }, 'Sistem')),
+        h('span', { class: 'lg k-note' }, 'Nota'), h('span', { class: 'lg k-drum' }, 'Davul'), h('span', { class: 'lg k-pad' }, 'Pad'), h('span', { class: 'lg k-smp' }, 'Ses'), h('span', { class: 'lg k-act' }, 'Komut'), h('span', { class: 'lg res' }, 'Sistem')),
       this.editor(),
       h('div', { class: 'dlg-f' },
         h('button', { class: 'btn', onclick: () => { this.app.settings.keys = defaultBindings(); this.changed(); } }, 'Varsayılan tuşlara dön')));
@@ -114,10 +114,11 @@ export class Settings {
       else if (t === 'note') keys[code] = { t, o: 0 };
       else if (t === 'drum') keys[code] = { t, r: 'kick' };
       else if (t === 'smp') keys[code] = { t, id: [...library.keys()][0] ?? '' };
+      else if (t === 'pad') keys[code] = { t, i: 1 };
       else keys[code] = { t, a: 'octUp' };
       this.changed();
     };
-    const types = h('div', { class: 'seg' }, [['none', 'Boş'], ['note', 'Nota'], ['drum', 'Davul'], ['smp', 'Ses'], ['act', 'Komut']].map(([v, l]) =>
+    const types = h('div', { class: 'seg' }, [['none', 'Boş'], ['note', 'Nota'], ['drum', 'Davul'], ['pad', 'Pad'], ['smp', 'Ses'], ['act', 'Komut']].map(([v, l]) =>
       h('button', { role: 'radio', 'aria-checked': String(type === v), onclick: () => setType(v) }, l)));
     let value = null;
     if (type === 'note') {
@@ -127,6 +128,9 @@ export class Settings {
     } else if (type === 'drum') {
       value = h('select', { 'aria-label': 'Davul sesi', onchange: (e) => { keys[code].r = e.target.value; this.changed(); } },
         DRUM_ROWS.map((r) => h('option', { value: r.id, selected: r.id === b.r }, r.name)));
+    } else if (type === 'pad') {
+      value = h('select', { 'aria-label': 'Pad', onchange: (e) => { keys[code].i = +e.target.value; this.changed(); } },
+        [1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => h('option', { value: i, selected: i === b.i }, `Pad ${i}`)));
     } else if (type === 'smp') {
       value = library.size
         ? h('select', { 'aria-label': 'Ses', onchange: (e) => { keys[code].id = e.target.value; this.changed(); } },
@@ -144,13 +148,15 @@ export class Settings {
     const tog = (key, label, hint) => h('label', { class: 'check row' },
       h('input', { type: 'checkbox', checked: !!s[key], onchange: (e) => { s[key] = e.target.checked; this.changed(); } }),
       h('span', {}, label, hint ? h('small', {}, hint) : null));
-    const trail = h('div', { class: 'seg' }, [['short', 'Kısa'], ['mid', 'Orta'], ['long', 'Uzun']].map(([v, l]) =>
-      h('button', { role: 'radio', 'aria-checked': String(s.trail === v), onclick: () => { s.trail = v; this.changed(); } }, l)));
+    const choice = (key, opts) => h('div', { class: 'seg' }, opts.map(([v, l]) =>
+      h('button', { role: 'radio', 'aria-checked': String(s[key] === v), onclick: () => { s[key] = v; this.changed(); } }, l)));
     return h('div', { class: 'view-tab' },
-      tog('grid', 'Izgara', 'Nota alanının arkasındaki çizgiler. Kapalıyken arka plan tamamen karanlık.'),
-      tog('flow', 'Akış görünümü', 'Notalar akan çizgiler olarak görünür. Kapalıyken klasik nota blokları.'),
+      h('div', { class: 'row' }, h('span', {}, 'Görünüm', h('small', { class: 'muted', style: 'display:block' }, 'Otomatik: dururken piyano, çalarken çizgiler')),
+        choice('view', [['auto', 'Otomatik'], ['piano', 'Piyano'], ['lines', 'Çizgiler']])),
+      h('div', { class: 'row' }, h('span', {}, 'Çizgilerin arkasındaki synthwave ambiyansı'), choice('ambient', [['off', 'Kapalı'], ['soft', 'Hafif'], ['full', 'Tam']])),
+      h('div', { class: 'row' }, h('span', {}, 'Çizgilerin arkasında kalan iz'), choice('trail', [['short', 'Kısa'], ['mid', 'Orta'], ['long', 'Uzun']])),
+      tog('grid', 'Izgara (çizgiler görünümünde)', 'Ambiyans kapalıyken çizgilerin arkasına nota satırları çizer.'),
       tog('follow', 'Takip', 'Çalarken ekran kendiliğinden kayar.'),
-      h('div', { class: 'row' }, h('span', {}, 'Çizgilerin arkasında kalan iz'), trail),
       h('div', { class: 'row' }, h('span', {}, 'Panellerin yeri ve boyutu'),
         h('button', { class: 'btn', onclick: () => this.layout.reset(DEFAULT_LAYOUT) }, 'Yerleşimi sıfırla')),
       h('p', { class: 'muted' }, 'Panelleri başlığından tutup sürükleyerek sağa ya da sola taşıyabilir, sağ alt köşesinden boyutlandırabilir, ⧉ ile ayrı pencerede açabilirsin.'));

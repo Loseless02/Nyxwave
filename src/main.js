@@ -52,11 +52,6 @@ const app = {
   vtrack() { return this.p.tracks.find((t) => t.kind === 'voice'); },
   midiName: (m) => midiName(m, prefersFlat(app.p.key, app.p.scale)),
 };
-// roll reads these through app.ui
-Object.defineProperties(app.ui, {
-  flow: { get: () => settings.flow, set: (v) => { settings.flow = v; } },
-  follow: { get: () => settings.follow, set: (v) => { settings.follow = v; } },
-});
 window.nyx = app; // handy for debugging in devtools
 
 app.ensureAudio = () => {
@@ -136,6 +131,7 @@ const PANELS = [
   { id: 'sound', title: 'Ses & Efekt' },
   { id: 'master', title: 'Ana çıkış' },
   { id: 'ideas', title: 'Fikirler' },
+  { id: 'pads', title: 'Pad' },
   { id: 'drums', title: 'Davul' },
   { id: 'sounds', title: 'Sesler · yüklediklerin' },
   { id: 'scene', title: 'Sahne · 3D ses' },
@@ -194,7 +190,7 @@ function applyAll() {
   roll.dirty = true;
   renderHeader(); renderTracks(); renderSound(); renderMaster(); renderTools(); renderPanels(); buildPiano();
 }
-function renderPanels() { renderIdeas(); renderDrums(); renderSounds(); renderScene(); renderMic(); }
+function renderPanels() { renderIdeas(); renderPads(); renderDrums(); renderSounds(); renderScene(); renderMic(); }
 
 function stopRecIfAny() { if (app.voice?.recording) finishRec(); }
 
@@ -329,7 +325,7 @@ $('#bars').onchange = (e) => {
 $('#filebtn').onclick = (e) => {
   const r = e.currentTarget.getBoundingClientRect();
   openMenu(r.left, r.bottom, [
-    ['Yeni proje', newProj], ['Aç…', openProject], ['Kaydet…', saveProject],
+    ['Yeni proje…', () => confirmNew(r.left, r.bottom)], ['Aç…', openProject], ['Kaydet…', saveProject],
   ]);
 };
 $('#settingsbtn').onclick = () => settingsDlg.show('keys');
@@ -482,14 +478,11 @@ function renderTools() {
   applyView();
 }
 function applyView() {
-  $('#flow').setAttribute('aria-pressed', String(settings.flow));
-  $('#grid').setAttribute('aria-pressed', String(settings.grid));
+  seg($('#view'), settings.view || 'auto', (v) => { settings.view = v; saveUi(); applyView(); });
   $('#follow').setAttribute('aria-pressed', String(settings.follow));
   roll.dirty = true;
 }
 const flipSetting = (k) => () => { settings[k] = !settings[k]; saveUi(); applyView(); };
-$('#flow').onclick = flipSetting('flow');
-$('#grid').onclick = flipSetting('grid');
 $('#follow').onclick = flipSetting('follow');
 $('#fit').onclick = () => roll.fitAll();
 const setOct = (d) => { app.ui.octave = Math.max(1, Math.min(6, app.ui.octave + d)); renderTools(); buildPiano(); };
@@ -526,8 +519,8 @@ function buildPiano() {
   litPrev = new Map();
   pianoDirty = true;
   $('#keyhint').textContent = app.track.kind === 'drums'
-    ? 'Davul seçili: A S D F G H tuşları davul çalar · Numpad 1–6 her zaman davul'
-    : 'Beyaz tuşlar A…İ ve Z…. · siyahlar W E T Y U O P Ü · ↑ ↓ oktav · Numpad 1–6 davul';
+    ? 'Davul seçili: A S D F G H tuşları davul çalar · Numpad 1–9 pad'
+    : 'Beyaz tuşlar A…İ ve Z…. · siyahlar W E T Y U O P Ü · ↑ ↓ oktav · Numpad 1–9 pad';
 }
 navigator.keyboard?.getLayoutMap?.().then((m) => { layoutMap = m; buildPiano(); }).catch(() => {});
 
@@ -643,7 +636,7 @@ function openChordPicker(bar, x, y) {
 app.openChordPicker = openChordPicker;
 function closePop() { $('#popover').hidden = true; }
 document.addEventListener('pointerdown', (e) => {
-  if (!$('#popover').hidden && !e.target.closest('#popover, #filebtn, #recopt') && e.target.id !== 'roll') closePop();
+  if (!$('#popover').hidden && !e.target.closest('#popover, #filebtn, #recopt, #newbtn') && e.target.id !== 'roll') closePop();
 });
 
 let chordVoices = [];
@@ -731,6 +724,62 @@ function updateDrumNow(pos) {
   drumNow = s;
 }
 
+// ---------------------------------------------------------------- drum pads (SPD style)
+// Nine pads in numpad order (7 8 9 on top). Each plays a drum sound or any loaded sound.
+const PAD_ORDER = [7, 8, 9, 4, 5, 6, 1, 2, 3];
+let padEls = {};
+function padLabel(p) {
+  if (!p) return 'Boş';
+  if (p.t === 'drum') return DRUM_ROWS.find((r) => r.id === p.r)?.name ?? '';
+  return sampleName(p.id);
+}
+function renderPads() {
+  padEls = {};
+  const grid = h('div', { class: 'pads' }, PAD_ORDER.map((i) => {
+    const p = settings.pads[i];
+    const el = h('button', { class: 'pad' + (p ? '' : ' empty'), 'aria-label': `Pad ${i}: ${padLabel(p)}`, title: 'Tıkla: çal · Sağ tık: ses ata' },
+      h('span', { class: 'pk' }, String(i)), h('span', { class: 'pn' }, padLabel(p)));
+    el.addEventListener('pointerdown', (e) => { if (e.button === 0) { e.preventDefault(); hitPad(i); } });
+    el.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); hitPad(i); } });
+    el.addEventListener('contextmenu', (e) => { e.preventDefault(); openPadMenu(i, e.clientX, e.clientY); });
+    padEls[i] = el;
+    return el;
+  }));
+  B.pads.replaceChildren(grid, h('p', { class: 'note' }, 'Tıkla ya da Numpad 1–9 ile çal. Sağ tık: pede davul sesi ya da yüklediğin bir ses ata. Kayıt açıkken davul vuruşları ızgaraya yazılır.'));
+}
+function hitPad(i) {
+  const p = settings.pads[i];
+  flashPad(i);
+  if (!p) { toast('Bu pad boş: sağ tıkla bir ses ata'); return; }
+  if (p.t === 'drum') app.live.drum(p.r);
+  else { app.ensureAudio(); app.engine.playSample(app.p.tracks.find((t) => t.id === 'smp'), p.id, app.engine.ctx.currentTime); }
+}
+function flashPad(i) {
+  const el = padEls[i];
+  if (!el) return;
+  el.classList.remove('hit');
+  void el.offsetWidth;
+  el.classList.add('hit');
+}
+app.padFlash = (row) => { for (let i = 1; i <= 9; i++) { const p = settings.pads[i]; if (p?.t === 'drum' && p.r === row) flashPad(i); } };
+function openPadMenu(i, x, y) {
+  const pop = $('#popover');
+  const set = (v) => { settings.pads[i] = v; saveUi(); closePop(); renderPads(); };
+  pop.setAttribute('role', 'menu');
+  pop.replaceChildren(
+    h('div', { style: 'padding:4px 10px 6px;color:var(--muted);font-size:11px' }, `Pad ${i}`),
+    ...DRUM_ROWS.map((r) => h('button', { role: 'menuitem', onclick: () => set({ t: 'drum', r: r.id }) }, h('span', {}, 'Davul'), h('b', { style: 'font:500 13px var(--font)' }, r.name))),
+    library.size ? h('hr') : null,
+    ...[...library.values()].map((s) => h('button', { role: 'menuitem', onclick: () => set({ t: 'smp', id: s.id }) }, h('span', {}, 'Ses'), h('b', { style: 'font:500 13px var(--font)' }, s.name))),
+    h('hr'),
+    h('button', { role: 'menuitem', onclick: () => { closePop(); pickAudioFiles(); } }, h('span', {}, 'Yeni ses yükle…')),
+    h('button', { role: 'menuitem', onclick: () => set(null) }, h('span', {}, 'Pedi boşalt')));
+  pop.hidden = false;
+  const r = pop.getBoundingClientRect();
+  pop.style.left = Math.min(x, innerWidth - r.width - 8) + 'px';
+  pop.style.top = Math.min(y, innerHeight - r.height - 8) + 'px';
+}
+
 // ---------------------------------------------------------------- sounds (user library)
 let previewVoice = null;
 function previewSample(id) {
@@ -750,7 +799,7 @@ async function importAudio(files) {
   toast(parts.join(' · ') || 'Eklenecek ses yok');
   if (r.added.length) { layout.open('sounds'); afterLibraryChange(); }
 }
-function afterLibraryChange() { renderSounds(); renderSound(); renderDrums(); renderTracks(); }
+function afterLibraryChange() { renderSounds(); renderSound(); renderDrums(); renderPads(); renderTracks(); }
 function pickAudioFiles() {
   const inp = h('input', { type: 'file', accept: ACCEPT, multiple: true });
   inp.onchange = () => importAudio(inp.files);
@@ -764,6 +813,7 @@ async function deleteSample(id) {
     if (t.rows) for (const r of Object.values(t.rows)) if (r.sample === id) r.sample = null;
   }
   for (const [code, b] of Object.entries(settings.keys)) if (b.t === 'smp' && b.id === id) delete settings.keys[code];
+  settings.pads = settings.pads.map((p) => (p?.t === 'smp' && p.id === id ? null : p));
   saveUi();
   autosave(app.p);
   buildPiano();
@@ -896,11 +946,11 @@ function renderScene() {
     h('div', { class: 'scenewrap' }, scene.el),
     sceneCtl,
     h('div', { class: 'row' },
-      h('button', { class: 'btn sm', onclick: () => { for (const t of app.p.tracks) t.pos = { ...ROOM_PRESET[t.id] }; app.applyMix(); scene.render(); renderSceneControls(); } }, 'Oda düzeni'),
+      h('button', { class: 'btn sm', onclick: () => { for (const t of app.p.tracks) { const r = ROOM_PRESET[t.id]; t.pos = { x: r.x, y: r.y, z: r.z }; t.mirror = !!r.mirror; } app.applyMix(); scene.render(); renderSceneControls(); } }, 'Oda düzeni'),
       h('button', { class: 'btn sm', onclick: () => { for (const t of app.p.tracks) { t.pos = { x: 0, y: 0, z: 0 }; t.orbit = 0; } app.applyMix(); scene.render(); renderSceneControls(); } }, 'Hepsini ortala')),
     h('p', { class: 'note' }, m.spatial === '3d'
-      ? 'Noktaları sürükle: ses o yönden gelir. Yükseklik ile yukarı/aşağı, 8D ile sesin kafanın etrafında dönmesi.'
-      : 'Stereo modda sadece sağ/sol çalışır. Önü, arkası ve yüksekliği duymak için 3D modunu kulaklıkla aç.'));
+      ? 'Noktaları sürükle: ses o yönden gelir. Uzaklaştıkça kısılır, matlaşır ve odaya karışır; arkadakiler daha boğuk, yukarıdakiler daha parlak. Ayna açık sesler iki kulakta simetrik çalar.'
+      : 'Stereo modda yön sağ/sol, uzaklık ise ses seviyesi ve tını olarak duyulur. Önü, arkası ve yüksekliği tam duymak için 3D modunu kulaklıkla aç.'));
   renderSceneControls();
   requestAnimationFrame(() => scene.render());
 }
@@ -911,7 +961,12 @@ function renderSceneControls() {
   sceneCtl.replaceChildren(
     h('span', { class: 'scname', style: `--c:${t.color}` }, t.name),
     knob({ label: 'Yükseklik', value: t.pos.y, min: -1, max: 1, def: 0, color: t.color, fmt: (v) => (v > 0.05 ? 'yukarı' : v < -0.05 ? 'aşağı' : 'orta'), onInput: set((v) => { t.pos.y = v; }) }).el,
-    knob({ label: '8D dönüş', value: t.orbit || 0, def: 0, color: t.color, fmt: (v) => (v < 0.01 ? 'kapalı' : Math.round(v * 100)), title: 'Ses kafanın etrafında döner', onInput: set((v) => { t.orbit = v; }) }).el);
+    knob({ label: '8D dönüş', value: t.orbit || 0, def: 0, color: t.color, fmt: (v) => (v < 0.01 ? 'kapalı' : Math.round(v * 100)), title: 'Ses kafanın etrafında döner', onInput: set((v) => { t.orbit = v; }) }).el,
+    h('button', {
+      class: 'chip sm', 'aria-pressed': String(!!t.mirror),
+      title: 'Ayna: ses iki ikiz olarak iki tarafta birden çalar (sağa çekince sol ikiz de sola gider). Bas ve pad gibi iki kulakta duyulması gereken sesler için.',
+      onclick: () => { t.mirror = !t.mirror; app.applyMix(); scene.render(); renderSceneControls(); },
+    }, 'Ayna'));
 }
 
 // ---------------------------------------------------------------- mic
@@ -1048,16 +1103,35 @@ async function openProject() {
     toast('Proje açıldı');
   } catch (err) { console.error(err); toast('Bu dosya açılamadı'); }
 }
+// "Yeni": wipe everything (notes, chords, drums, vocal take, mix) after a confirm.
+function confirmNew(x, y) {
+  const pop = $('#popover');
+  pop.removeAttribute('role');
+  pop.replaceChildren(h('div', { class: 'confirm' },
+    h('b', {}, 'Her şey silinsin mi?'),
+    h('p', {}, 'Notalar, akorlar, davul, vokal kaydı ve ses ayarları sıfırlanır. Yüklediğin sesler kalır. Notaları Ctrl+Z ile geri alabilirsin (vokal kaydı hariç).'),
+    h('div', { class: 'row' },
+      h('button', { class: 'btn danger', onclick: () => { closePop(); newProj(); } }, 'Hepsini sil'),
+      h('button', { class: 'btn', onclick: closePop }, 'Vazgeç'))));
+  pop.hidden = false;
+  pop.style.left = Math.min(x, innerWidth - pop.offsetWidth - 8) + 'px';
+  pop.style.top = y + 6 + 'px';
+  pop.querySelector('.btn').focus();
+}
 function newProj() {
   app.transport?.stop();
   app.beginEdit();
   const fresh = newProject(false);
-  Object.assign(app.p, { chords: fresh.chords, tracks: fresh.tracks, bars: fresh.bars });
+  for (const k of Object.keys(app.p)) delete app.p[k];
+  Object.assign(app.p, fresh);
+  if (app.voice) { app.voice.stopPlayback(); app.voice.take = null; }
   app.ui.selSet.clear();
   autosave(app.p);
   applyAll();
-  toast('Boş proje. Fikirler panelinden bir kalıp seç ya da çizmeye başla. (Ctrl+Z geri alır)');
+  roll.fitAll();
+  toast('Boş proje. Fikirler panelinden bir kalıp seç, çizmeye başla ya da Kayıt ile çal.');
 }
+$('#newbtn').onclick = (e) => { const r = e.currentTarget.getBoundingClientRect(); confirmNew(r.left, r.bottom); };
 $('#export').onclick = exportWav;
 
 // ---------------------------------------------------------------- keyboard
@@ -1132,6 +1206,9 @@ function onKeyDown(e) {
   } else if (b.t === 'drum') {
     pressed.set(e.code, null);
     app.live.drum(b.r);
+  } else if (b.t === 'pad') {
+    pressed.set(e.code, null);
+    hitPad(b.i);
   } else if (b.t === 'smp') {
     pressed.set(e.code, null);
     app.ensureAudio();

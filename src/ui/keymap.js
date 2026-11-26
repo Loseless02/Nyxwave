@@ -47,8 +47,8 @@ export function defaultBindings() {
   // Black keys on the row above, sitting in the gaps like a real piano.
   const blacks = { KeyW: 1, KeyE: 3, KeyT: 6, KeyY: 8, KeyU: 10, KeyO: 13, KeyP: 15, BracketRight: 18 };
   for (const [c, o] of Object.entries(blacks)) b[c] = note(o);
-  // Numpad = drum pads.
-  ['Numpad1', 'Numpad2', 'Numpad3', 'Numpad4', 'Numpad5', 'Numpad6'].forEach((c, i) => { b[c] = { t: 'drum', r: DRUM_ROWS[i].id }; });
+  // Numpad = the 9 drum pads (same layout as the pad panel).
+  for (let i = 1; i <= 9; i++) b['Numpad' + i] = { t: 'pad', i };
   b.Numpad0 = { t: 'drum', r: 'kick' };
   b.ArrowUp = { t: 'act', a: 'octUp' };
   b.ArrowDown = { t: 'act', a: 'octDown' };
@@ -68,21 +68,25 @@ export function bindingLabel(b) {
   if (b.t === 'note') return noteOffsetLabel(b.o);
   if (b.t === 'drum') return DRUM_ROWS.find((r) => r.id === b.r)?.name ?? '';
   if (b.t === 'smp') return sampleName(b.id);
+  if (b.t === 'pad') return 'Pad ' + b.i;
   if (b.t === 'act') return { octUp: 'Okt ↑', octDown: 'Okt ↓', play: 'Çal', capture: 'Kayıt', undo: 'Geri' }[b.a] ?? (b.a.startsWith('track') ? 'Kanal ' + b.a.slice(5) : '');
   return '';
 }
 
 export const DEFAULT_LAYOUT = {
   left: ['tracks', 'sound', 'master'],
-  right: ['ideas', 'drums', 'sounds', 'scene', 'mic'],
+  right: ['ideas', 'pads', 'drums', 'sounds', 'scene', 'mic'],
   collapsed: { sounds: true, scene: true, mic: true },
   wl: 268, wr: 380, pianoH: 128, heights: {},
 };
 
 export function loadSettings() {
   const base = {
-    keys: defaultBindings(), grid: false, flow: true, follow: true, trail: 'mid', layout: structuredClone(DEFAULT_LAYOUT),
+    keys: defaultBindings(), grid: false, view: 'auto', ambient: 'full', follow: true, trail: 'mid', layout: structuredClone(DEFAULT_LAYOUT),
     rec: { bars: 2, start: 0, q: 1, countIn: true, metro: true },
+    // drum pads, numpad layout: index 1..9 (1 = bottom left like a numpad)
+    pads: [null, { t: 'drum', r: 'kick' }, { t: 'drum', r: 'snare' }, { t: 'drum', r: 'clap' }, { t: 'drum', r: 'hat' },
+      { t: 'drum', r: 'open' }, { t: 'drum', r: 'tom' }, null, null, null],
   };
   try {
     const s = JSON.parse(localStorage.getItem(KEY) || 'null');

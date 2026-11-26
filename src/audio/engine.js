@@ -111,22 +111,24 @@ export class Engine {
     const input = c.createBiquadFilter(); input.type = 'lowpass';
     const shaper = c.createWaveShaper();
     const gain = c.createGain();
-    const sp = c.createStereoPanner();
-    const pn = c.createPanner();
-    pn.panningModel = 'HRTF'; pn.distanceModel = 'inverse';
-    pn.refDistance = 1.2; pn.maxDistance = 20; pn.rolloffFactor = 0.5;
+    // always stereo from here on, so a mono synth can be split into two mirrored sources
+    gain.channelCount = 2; gain.channelCountMode = 'explicit'; gain.channelInterpretation = 'speakers';
+    // distance / direction colouring: far = quieter + duller, behind = darker, above = brighter
+    const air = c.createBiquadFilter(); air.type = 'lowpass'; air.frequency.value = 20000; air.Q.value = 0.5;
+    const shelf = c.createBiquadFilter(); shelf.type = 'highshelf'; shelf.frequency.value = 5500;
+    const dist = c.createGain();
     const bus = track.kind === 'drums' ? this.drumBus : track.kind === 'voice' ? this.mix : this.melodic;
-    sp.connect(bus); pn.connect(bus);
-    input.connect(shaper).connect(gain);
+    input.connect(shaper).connect(gain).connect(air).connect(shelf).connect(dist);
     const room = c.createGain(), hall = c.createGain();
     gain.connect(room).connect(this.rev.room.inp);
     gain.connect(hall).connect(this.rev.hall.inp);
-    ch = { input, shaper, gain, sp, pn, room, hall, chorus: null, echo: null, orbit: null, route: null, curveKey: '' };
+    ch = { input, shaper, gain, air, shelf, dist, bus, room, hall, chorus: null, echo: null, orbit: null, route: null, curveKey: '' };
     this.channels.set(track.id, ch);
     return ch;
   }
 
   setSpatial(mode, tracks) {
+    if (mode !== this.spatial) for (const ch of this.channels.values()) ch.route = null; // rebuild panners
     this.spatial = mode;
     this.applyTracks(tracks);
   }
@@ -142,8 +144,9 @@ export class Engine {
       ch.input.Q.setTargetAtTime(0.5 + (t.res || 0) * 14, now, 0.02);
       const ck = `${(t.drive || 0).toFixed(2)}|${(t.lofi || 0).toFixed(2)}`;
       if (ck !== ch.curveKey) { ch.curveKey = ck; ch.shaper.curve = colorCurve(t.drive || 0, t.lofi || 0); }
-      const hallSend = t.spaceType === 'room' ? 0 : t.space * 0.8;
-      const roomSend = t.spaceType === 'room' ? t.space * 0.9 : 0;
+      const far = 1 + 1.6 * Math.min(1, Math.hypot(t.pos?.x || 0, t.pos?.z || 0)); // far sources sit deeper in the room
+      const hallSend = t.spaceType === 'room' ? 0 : t.space * 0.8 * far;
+      const roomSend = t.spaceType === 'room' ? t.space * 0.9 * far : 0;
       ch.room.gain.setTargetAtTime(roomSend, now, 0.02);
       ch.hall.gain.setTargetAtTime(hallSend, now, 0.02);
       this.applyChorus(ch, t.chorus || 0);
@@ -203,50 +206,102 @@ export class Engine {
     if (ch.echoKey !== t.echoTime) { ch.echoKey = t.echoTime; this.echoTime(ch, t.echoTime); }
   }
 
-  // Stereo pan or 3D (HRTF) position; optional 8D orbit driven by oscillators.
+  makePanner() {
+    const c = this.ctx;
+    if (this.spatial === '3d') {
+      const p = c.createPanner();
+      p.panningModel = 'HRTF'; p.distanceModel = 'inverse';
+      p.refDistance = 1; p.maxDistance = 50; p.rolloffFactor = 0; // distance is handled by air/dist below
+      return p;
+    }
+    return c.createStereoPanner();
+  }
+
+  // Where a channel sounds from. Stereo = pan, 3D = HRTF direction. Both modes also get
+  // distance (quieter, duller, wetter), behind (darker) and height (brighter) colouring.
+  // mirror = the sound is two twins at (x, z) and (-x, z): wide but always in both ears.
+  // orbit = "8D": oscillators drive the position, so it spins without any JS timers.
   applySpace(ch, t) {
     const c = this.ctx, now = c.currentTime;
     const pos = t.pos || { x: 0, y: 0, z: 0 };
-    const mode = this.spatial;
-    if (ch.route !== mode) {
-      try { ch.gain.disconnect(ch.sp); } catch { /* */ }
-      try { ch.gain.disconnect(ch.pn); } catch { /* */ }
-      ch.gain.connect(mode === '3d' ? ch.pn : ch.sp);
-      ch.route = mode;
+    const mode = this.spatial, mirror = !!t.mirror;
+    const route = `${mode}|${mirror}`;
+    if (ch.route !== route) {
+      if (ch.orbit) { ch.orbit.stop(); ch.orbit = null; }
+      try { ch.dist.disconnect(); } catch { /* */ }
+      for (const n of ch.pans || []) { try { n.disconnect(); } catch { /* */ } }
+      if (mirror) {
+        const split = c.createChannelSplitter(2);
+        const L = this.makePanner(), R = this.makePanner();
+        ch.dist.connect(split);
+        split.connect(L, 0); split.connect(R, 1);
+        L.connect(ch.bus); R.connect(ch.bus);
+        ch.pans = [L, R];
+        ch.split = split;
+      } else {
+        const P = this.makePanner();
+        ch.dist.connect(P).connect(ch.bus);
+        ch.pans = [P];
+      }
+      ch.route = route;
     }
+
+    const d = Math.min(1, Math.hypot(pos.x, pos.z));
+    const behind = Math.max(0, pos.z);
+    ch.dist.gain.setTargetAtTime((1 / (1 + 2.4 * d)) * (1 - 0.18 * behind), now, 0.04);
+    const airHz = 20000 * Math.pow(0.075, d) * (1 - 0.55 * behind) * (pos.y < 0 ? 1 + 0.5 * pos.y : 1);
+    ch.air.frequency.setTargetAtTime(Math.max(700, airHz), now, 0.04);
+    ch.shelf.gain.setTargetAtTime(4.5 * pos.y - 3 * behind, now, 0.04);
+
     const rate = (t.orbit || 0) > 0.001 ? 0.02 + t.orbit * 0.23 : 0;
-    const okey = rate ? `${mode}|${rate.toFixed(3)}|${pos.x.toFixed(2)}|${pos.z.toFixed(2)}` : '';
+    const okey = rate ? `${route}|${rate.toFixed(3)}|${pos.x.toFixed(2)}|${pos.z.toFixed(2)}` : '';
     if (ch.orbit && ch.orbit.key !== okey) { ch.orbit.stop(); ch.orbit = null; }
+    const [A, B] = ch.pans; // B only in mirror mode (A = left twin, B = right twin)
+
     if (mode === '3d') {
-      ch.pn.positionY.setTargetAtTime(pos.y * 2, now, 0.03);
+      for (const P of ch.pans) P.positionY.setTargetAtTime(pos.y * 1.6, now, 0.03);
       if (rate) {
-        ch.pn.positionX.setValueAtTime(0, now);
-        ch.pn.positionZ.setValueAtTime(0, now);
+        for (const P of ch.pans) { P.positionX.setValueAtTime(0, now); P.positionZ.setValueAtTime(0, now); }
         if (!ch.orbit) {
-          const r = Math.max(0.8, Math.hypot(pos.x, pos.z)) * 2.5;
-          const ox = c.createOscillator(), oz = c.createOscillator(), gx = c.createGain(), gz = c.createGain();
+          const r = Math.max(0.6, Math.hypot(pos.x, pos.z)) * 2.2;
+          const ox = c.createOscillator(), oz = c.createOscillator();
           ox.frequency.value = rate; oz.frequency.value = rate; oz.setPeriodicWave(this.cosWave);
-          gx.gain.value = r; gz.gain.value = r;
-          ox.connect(gx).connect(ch.pn.positionX);
-          oz.connect(gz).connect(ch.pn.positionZ);
+          const gains = [];
+          const wire = (src, param, k) => { const g = c.createGain(); g.gain.value = k; src.connect(g).connect(param); gains.push(g); };
+          wire(ox, A.positionX, r); wire(oz, A.positionZ, r);
+          if (B) { wire(ox, B.positionX, -r); wire(oz, B.positionZ, -r); } // twin on the opposite side
+          else wire(oz, ch.air.frequency, -ch.air.frequency.value * 0.35); // darker while behind
           ox.start(); oz.start();
-          ch.orbit = { key: okey, stop: () => { ox.stop(); oz.stop(); gx.disconnect(); gz.disconnect(); } };
+          ch.orbit = { key: okey, stop: () => { ox.stop(); oz.stop(); gains.forEach((g) => g.disconnect()); } };
         }
       } else {
-        ch.pn.positionX.setTargetAtTime(pos.x * 2.5, now, 0.03);
-        ch.pn.positionZ.setTargetAtTime(pos.z * 2.5, now, 0.03);
+        const ax = Math.abs(pos.x);
+        const place = (P, x) => {
+          let X = x * 2.2, Z = pos.z * 2.2;
+          if (Math.hypot(X, Z) < 0.3) Z = -0.3; // dead centre: just in front of the face
+          P.positionX.setTargetAtTime(X, now, 0.03);
+          P.positionZ.setTargetAtTime(Z, now, 0.03);
+        };
+        if (B) { place(A, -ax); place(B, ax); } else place(A, pos.x);
       }
     } else if (rate) {
-      ch.sp.pan.setValueAtTime(0, now);
+      for (const P of ch.pans) P.pan.setValueAtTime(0, now);
       if (!ch.orbit) {
-        const o = c.createOscillator(), g = c.createGain();
-        o.frequency.value = rate * 1.5; g.gain.value = 0.9;
-        o.connect(g).connect(ch.sp.pan);
+        const o = c.createOscillator();
+        o.frequency.value = rate * 1.5;
+        const gains = [];
+        const wire = (P, k) => { const g = c.createGain(); g.gain.value = k; o.connect(g).connect(P.pan); gains.push(g); };
+        wire(A, 0.95);
+        if (B) wire(B, -0.95);
         o.start();
-        ch.orbit = { key: okey, stop: () => { o.stop(); g.disconnect(); } };
+        ch.orbit = { key: okey, stop: () => { o.stop(); gains.forEach((g) => g.disconnect()); } };
       }
+    } else if (B) {
+      const ax = clamp(Math.abs(pos.x), 0, 1);
+      A.pan.setTargetAtTime(-ax, now, 0.03);
+      B.pan.setTargetAtTime(ax, now, 0.03);
     } else {
-      ch.sp.pan.setTargetAtTime(clamp(pos.x, -1, 1), now, 0.03);
+      A.pan.setTargetAtTime(clamp(pos.x, -1, 1), now, 0.03);
     }
   }
 

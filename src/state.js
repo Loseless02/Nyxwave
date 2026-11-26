@@ -6,7 +6,7 @@ const KEY = 'nyxwave.project.v1';
 // Per-channel effect defaults (every channel gets the same set of controls).
 const FX = {
   res: 0, drive: 0, lofi: 0, chorus: 0, spaceType: 'hall', echoTime: '3/16', echoFb: 0.35,
-  atk: 0.5, rel: 0.5, orbit: 0,
+  atk: 0.5, rel: 0.5, orbit: 0, mirror: false,
 };
 
 const synth = (id, name, preset, color, mix) => ({
@@ -21,8 +21,8 @@ export function newProject(demo = true) {
     tracks: [
       // pos: x = left/right, y = down/up, z = front(-)/back(+), all -1..1
       synth('lead', 'Melodi', 'neonLead', '#FFE7B0', { vol: 0.75, tone: 0.85, space: 0.35, echo: 0.3, pos: { x: 0, y: 0.15, z: 0.55 } }),
-      synth('pad', 'Pad', 'superSaw', '#FFB04F', { vol: 0.6, tone: 0.72, space: 0.5, echo: 0.1, chorus: 0.25, pos: { x: -0.35, y: 0.1, z: 0.35 } }),
-      synth('bass', 'Bas', 'sawBass', '#FF5D7D', { vol: 0.75, tone: 0.62, space: 0.04, echo: 0, spaceType: 'room', pos: { x: 0, y: 0.7, z: 0 } }),
+      synth('pad', 'Pad', 'superSaw', '#FFB04F', { vol: 0.6, tone: 0.72, space: 0.5, echo: 0.1, chorus: 0.25, mirror: true, pos: { x: 0.6, y: 0.1, z: 0.35 } }),
+      synth('bass', 'Bas', 'sawBass', '#FF5D7D', { vol: 0.75, tone: 0.62, space: 0.04, echo: 0, spaceType: 'room', mirror: true, pos: { x: 0.3, y: 0.7, z: 0 } }),
       synth('arp', 'Arp', 'pluck', '#3FE0E8', { vol: 0.55, tone: 0.75, space: 0.35, echo: 0.35, pos: { x: 0.45, y: 0.2, z: 0.1 } }),
       {
         id: 'drums', name: 'Davul', kind: 'drums', kit: '80s', color: '#A98BFF', mute: false, solo: false,

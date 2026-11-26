@@ -18,7 +18,9 @@ export const stepDur = (project, slow) => 60 / (project.bpm * slow) / 4;
 // Schedule everything that starts on `step` at time `t`. Returns voice handles.
 export function scheduleStep(e, project, idx, step, t, sd, onVoice) {
   for (const { tr, n } of idx.get(step) || []) {
-    onVoice?.(e.playNote(tr, n.p, t, n.l * sd, n.v ?? 0.8));
+    // not `onVoice?.(e.playNote(...))`: optional call would skip playNote when onVoice is missing
+    const v = e.playNote(tr, n.p, t, n.l * sd, n.v ?? 0.8);
+    if (onVoice) onVoice(v);
   }
   const dr = project.tracks.find((x) => x.kind === 'drums');
   if (dr) {

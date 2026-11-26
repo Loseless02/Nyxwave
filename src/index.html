@@ -26,6 +26,7 @@
     </div>
     <div class="grow" data-tauri-drag-region></div>
     <canvas id="meter" class="meter" width="120" height="16" aria-hidden="true"></canvas>
+    <button id="newbtn" class="ghost" title="Her şeyi silip boş bir projeyle başla">Yeni</button>
     <button id="filebtn" class="ghost" aria-haspopup="menu">Dosya</button>
     <button id="export" class="primary" title="Şarkıyı WAV olarak dışa aktar (Ctrl+E)">WAV al</button>
     <button id="settingsbtn" class="ib big" aria-label="Ayarlar" title="Ayarlar: tuş atama, görünüm">
@@ -53,8 +54,11 @@
         </div>
         <div class="grow"></div>
         <div class="views">
-          <button id="flow" class="chip sm" aria-pressed="true" title="Çalarken notalar akan çizgilere dönüşür (düzenlerken hep klasik görünüm)">Akış</button>
-          <button id="grid" class="chip sm" aria-pressed="false" title="Arka plandaki ızgara çizgileri">Izgara</button>
+          <div class="seg" id="view" role="radiogroup" aria-label="Görünüm">
+            <button data-v="auto" title="Dururken piyano, çalarken çizgiler">Otomatik</button>
+            <button data-v="piano" title="Hep piyano: notaları ve ritmi kutucuklarla izle">Piyano</button>
+            <button data-v="lines" title="Hep çizgiler: synthwave görünümü, çizgileri sürükleyerek şekillendir">Çizgiler</button>
+          </div>
           <button id="follow" class="chip sm" aria-pressed="true" title="Çalarken ekran kayar">Takip</button>
           <button id="fit" class="chip sm" title="Tüm notaları ekrana sığdır">Sığdır</button>
           <span class="help" tabindex="0" title="Boş yere tıkla: nota koy (basılı tutup sürükleyerek yerleştir)&#10;Notayı sürükle: taşı · sağ kenarından: uzat/kısalt&#10;Shift+sürükle: kopyala · Ctrl+sürükle: alan seç · Ctrl+tık: seçime ekle&#10;Sağ tık (veya sağ tıkla sürükle): sil · Delete: seçileni sil&#10;Ctrl+A: hepsini seç · Ctrl+D: seçileni arkasına çoğalt&#10;Akor satırı: akoru değiştir · Ölçü numarası: oradan çal&#10;Tekerlek: yukarı/aşağı · Shift+tekerlek: sağa/sola&#10;Ctrl+tekerlek: yatay, Alt+tekerlek: dikey yakınlaştır">?</span>

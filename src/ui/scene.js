@@ -7,7 +7,7 @@ export function sceneView(app, { onChange }) {
   const cv = document.createElement('canvas');
   cv.className = 'scene-cv';
   cv.setAttribute('aria-label', 'Sahne: kanal noktalarını sürükleyerek sesin nereden geleceğini seç');
-  let drag = null, hover = null, geo = null;
+  let drag = null, dragTwin = false, hover = null, geo = null;
 
   const tracks = () => app.p.tracks;
   const dims = () => {
@@ -71,6 +71,16 @@ export function sceneView(app, { onChange }) {
       }
       const r = 8 + t.pos.y * 3 + (t.id === sel ? 2 : 0);
       g.globalAlpha = t.mute ? 0.35 : 1;
+      if (t.mirror && Math.abs(t.pos.x) > 0.03) {
+        // the mirrored twin: same sound, other ear
+        const tx = cx - t.pos.x * R;
+        g.strokeStyle = t.color + '55'; g.lineWidth = 1; g.setLineDash([2, 3]);
+        g.beginPath(); g.moveTo(x, y); g.lineTo(tx, y); g.stroke(); g.setLineDash([]);
+        g.fillStyle = t.color + '22';
+        g.beginPath(); g.arc(tx, y, r + 5, 0, Math.PI * 2); g.fill();
+        g.strokeStyle = t.color; g.lineWidth = 2;
+        g.beginPath(); g.arc(tx, y, r - 1, 0, Math.PI * 2); g.stroke();
+      }
       g.fillStyle = t.color + '33';
       g.beginPath(); g.arc(x, y, r + 7, 0, Math.PI * 2); g.fill();
       g.fillStyle = t.color;
@@ -88,11 +98,19 @@ export function sceneView(app, { onChange }) {
 
   const hit = (e) => {
     const r = cv.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
-    let best = null, bd = 20;
-    for (const t of tracks()) { const p = toXY(t), d = Math.hypot(p.x - mx, p.y - my); if (d < bd) { bd = d; best = t; } }
-    return { t: best, mx, my };
+    let best = null, bd = 20, twin = false;
+    for (const t of tracks()) {
+      const p = toXY(t), d = Math.hypot(p.x - mx, p.y - my);
+      if (d < bd) { bd = d; best = t; twin = false; }
+      if (t.mirror) {
+        const dt = Math.hypot(geo.cx - t.pos.x * geo.R - mx, p.y - my);
+        if (dt < bd) { bd = dt; best = t; twin = true; }
+      }
+    }
+    return { t: best, twin, mx, my };
   };
-  const place = (t, mx, my) => {
+  const place = (t, mx, my, twin) => {
+    if (twin) mx = 2 * geo.cx - mx; // dragging the twin moves its partner the opposite way
     let x = (mx - geo.cx) / geo.R, z = (my - geo.cy) / geo.R;
     const d = Math.hypot(x, z);
     if (d > 1) { x /= d; z /= d; }
@@ -100,15 +118,16 @@ export function sceneView(app, { onChange }) {
     t.pos.z = Math.round(z * 100) / 100;
   };
   cv.addEventListener('pointerdown', (e) => {
-    const { t } = hit(e);
+    const { t, twin } = hit(e);
     if (!t) return;
-    cv.setPointerCapture(e.pointerId);
+    try { cv.setPointerCapture(e.pointerId); } catch { /* */ }
     drag = t;
+    dragTwin = twin;
     app.selectTrack(t.id);
     render();
   });
   cv.addEventListener('pointermove', (e) => {
-    if (drag) { const { mx, my } = hit(e); place(drag, mx, my); onChange(); render(); return; }
+    if (drag) { const { mx, my } = hit(e); place(drag, mx, my, dragTwin); onChange(); render(); return; }
     const h = hit(e).t?.id ?? null;
     if (h !== hover) { hover = h; cv.style.cursor = h ? 'grab' : 'default'; render(); }
   });
@@ -121,7 +140,7 @@ export function sceneView(app, { onChange }) {
 
 // Positions matching "melody behind, drums close, bass from above".
 export const ROOM_PRESET = {
-  lead: { x: 0, y: 0.15, z: 0.55 }, pad: { x: -0.35, y: 0.1, z: 0.35 }, bass: { x: 0, y: 0.7, z: 0 },
+  lead: { x: 0, y: 0.15, z: 0.55 }, pad: { x: 0.6, y: 0.1, z: 0.35, mirror: true }, bass: { x: 0.3, y: 0.7, z: 0, mirror: true },
   arp: { x: 0.45, y: 0.2, z: 0.1 }, drums: { x: 0, y: -0.1, z: -0.35 }, voice: { x: 0, y: 0, z: -0.55 },
   smp: { x: -0.5, y: 0, z: -0.1 },
 };
