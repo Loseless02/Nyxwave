@@ -6,8 +6,10 @@ A small synthwave music maker for Windows. Draw or play simple melodies, drop in
 
 ## What it does
 
-- **Flow view.** Notes play as lines that bend into the next chord and leave a fading trail behind the playhead, with the current chord name on screen. The grid can be switched off for a clean, dark background, and a classic note-block editor is one click away.
-- **Play it live, or draw it first.** Your computer keyboard plays a piano laid out like a real one: white keys on `A…İ` continuing on `Z…`, black keys on `W E T Y U O P Ü` (Turkish Q). `↑` and `↓` change the octave, and numpad `1–6` are drum pads. You can also click the on-screen piano or plug in a MIDI keyboard. With **Yakala** (capture) on, whatever you play while the song runs is written into the roll.
+- **Flow view.** While the song plays, every voice is a line that glides into the next note like a sine wave and leaves a fading trail behind the playhead, with the current chord name on screen. The grid can be switched off for a clean, dark background.
+- **Piano-roll editing.** Click to place a note and keep holding to drag it into place. Drag notes to move them, pull the right edge to stretch them, Shift-drag to copy, Ctrl-drag to box-select, right-click to delete, `Ctrl+A` / `Ctrl+D` / `Delete` for selections. The flowing lines only appear while the song plays.
+- **Loop recording.** Press **Kayıt**: a four-beat count-in, then a short loop keeps repeating while whatever you play is quantized and written in, so you hear it on the next pass. Switch to another channel while it runs to layer the next part. Each pass is one undo step.
+- **Play it live, or draw it first.** Your computer keyboard plays a piano laid out like a real one: white keys on `A…İ` continuing on `Z…`, black keys on `W E T Y U O P Ü` (Turkish Q). `↑` and `↓` change the octave, and numpad `1–6` are drum pads. You can also click the on-screen piano or plug in a MIDI keyboard.
 - **No wrong notes.** "Gamda kal" snaps every key to the song's scale. "Akor" mode plays a whole chord per key.
 - **Instant songs.** Pick a chord progression and the pads, bass, arpeggio and drums fill in, in a calm, driving or fast style. "Melodi fikri" writes a melody idea over it. Change any bar's chord from the chord strip.
 - **Sounds.** 15 built-in synths (leads, supersaw pads, basses, plucks, FM bells, electric piano) and three synthesised drum kits, including the 80s gated snare.

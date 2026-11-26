@@ -45,10 +45,11 @@ export class Transport {
 
   invalidate() { this.idx = null; }
 
-  play(fromStep = 0) {
+  // at: optional context time to start (used for a count-in before recording)
+  play(fromStep = 0, at = null) {
     const ctx = this.e.ctx;
     this.step = fromStep;
-    this.next = ctx.currentTime + 0.06;
+    this.next = at ?? ctx.currentTime + 0.06;
     this.queue = [];
     this.playing = true;
     this.idx = null;
@@ -64,6 +65,7 @@ export class Transport {
     for (const v of this.voices) v.kill();
     this.voices.clear();
     this.queue = [];
+    this.loop = null;
     this.hooks.onStop?.();
   }
 
@@ -76,7 +78,9 @@ export class Transport {
     const now = ctx.currentTime;
     for (const v of this.voices) if (v.end < now) this.voices.delete(v);
     while (this.next < ahead) {
-      if (this.step >= total) { this.step = 0; this.hooks.onLoop?.(this.next); }
+      // loop = optional { a, b } step range (record loop); otherwise the whole song loops
+      const end = this.loop ? Math.min(this.loop.b, total) : total;
+      if (this.step >= end) { this.step = this.loop ? this.loop.a : 0; this.hooks.onLoop?.(this.next, this.step); }
       const sd = stepDur(p, this.e.slow);
       scheduleStep(this.e, p, this.idx, this.step, this.next, sd, (v) => this.voices.add(v));
       this.hooks.onStep?.(this.step, this.next);

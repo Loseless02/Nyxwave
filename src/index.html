@@ -14,7 +14,10 @@
     </div>
     <div class="transport">
       <button id="play" class="play" aria-label="Çal / durdur (Boşluk)" title="Çal / durdur (Boşluk)"></button>
-      <button id="capture" class="chip" aria-pressed="false" title="Çalarken bastığın tuşları notaya yazar (Ctrl+R)"><span class="dot"></span>Yakala</button>
+      <div class="recgrp">
+        <button id="rec" class="chip" aria-pressed="false" title="Döngü kaydı: sayım, sonra çaldıkların döngüye yazılır (Ctrl+R)"><span class="dot"></span><span>Kayıt</span></button>
+        <button id="recopt" class="ib" aria-label="Kayıt ayarları" title="Döngü uzunluğu, sayım, metronom, hizalama"><svg viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg></button>
+      </div>
     </div>
     <div class="fields">
       <label class="field" title="Dakikadaki vuruş">Tempo <input id="bpm" type="number" min="50" max="200" step="1"></label>
@@ -50,11 +53,11 @@
         </div>
         <div class="grow"></div>
         <div class="views">
-          <button id="flow" class="chip sm" aria-pressed="true" title="Notaları akan çizgiler olarak göster">Akış</button>
+          <button id="flow" class="chip sm" aria-pressed="true" title="Çalarken notalar akan çizgilere dönüşür (düzenlerken hep klasik görünüm)">Akış</button>
           <button id="grid" class="chip sm" aria-pressed="false" title="Arka plandaki ızgara çizgileri">Izgara</button>
           <button id="follow" class="chip sm" aria-pressed="true" title="Çalarken ekran kayar">Takip</button>
           <button id="fit" class="chip sm" title="Tüm notaları ekrana sığdır">Sığdır</button>
-          <span class="help" tabindex="0" title="Boş yere tıkla: nota ekle&#10;Sürükle: taşı · kenarından: uzat&#10;Sağ tık veya çift tık: sil&#10;Akor satırı: akoru değiştir · Ölçü numarası: oradan çal&#10;Tekerlek: yukarı/aşağı · Shift+tekerlek: sağa/sola&#10;Ctrl+tekerlek: yatay yakınlaştır · Alt+tekerlek: dikey yakınlaştır">?</span>
+          <span class="help" tabindex="0" title="Boş yere tıkla: nota koy (basılı tutup sürükleyerek yerleştir)&#10;Notayı sürükle: taşı · sağ kenarından: uzat/kısalt&#10;Shift+sürükle: kopyala · Ctrl+sürükle: alan seç · Ctrl+tık: seçime ekle&#10;Sağ tık (veya sağ tıkla sürükle): sil · Delete: seçileni sil&#10;Ctrl+A: hepsini seç · Ctrl+D: seçileni arkasına çoğalt&#10;Akor satırı: akoru değiştir · Ölçü numarası: oradan çal&#10;Tekerlek: yukarı/aşağı · Shift+tekerlek: sağa/sola&#10;Ctrl+tekerlek: yatay, Alt+tekerlek: dikey yakınlaştır">?</span>
         </div>
       </div>
       <div class="rollwrap">

@@ -1,18 +1,23 @@
 import { midiName, inScale, snapToScale, mod12, chordLabel, resolveChord, roman } from '../music/theory.js';
 
-const GUT = 48, HDR = 52;
+const GUT = 58, HDR = 52;
 const FONT = '"Bahnschrift", "Segoe UI Variable Text", "Segoe UI", sans-serif';
+const BLACK = new Set([1, 3, 6, 8, 10]);
+const ease = (t) => (1 - Math.cos(Math.PI * Math.max(0, Math.min(1, t)))) / 2; // sine-shaped glide
+const HALF_MAX = 3; // longest half-glide between two notes, in steps
 
-// Piano roll + flowing visualiser on one canvas.
+// Two faces on one canvas:
+//  - stopped: a piano-roll editor (place, move, stretch, select, delete notes)
+//  - playing (with "Akış" on): every voice drawn as a glowing line that glides into the next note
 export class Roll {
   constructor(canvas, app) {
     this.cv = canvas;
     this.g = canvas.getContext('2d', { alpha: false });
     this.app = app;
     this.x0 = 0;
-    this.pps = 22;
-    this.top = 84;
-    this.row = 13;
+    this.pps = 24;
+    this.edit = { row: 16, top: 80 }; // the view you edit in
+    this.row = 16; this.top = 80; // the view on screen (eases toward the target view)
     this.pos = null;
     this.hover = null;
     this.drag = null;
@@ -22,10 +27,10 @@ export class Roll {
     canvas.addEventListener('pointerdown', (e) => this.down(e));
     canvas.addEventListener('pointermove', (e) => this.move(e));
     canvas.addEventListener('pointerup', (e) => this.up(e));
+    canvas.addEventListener('pointercancel', (e) => this.up(e));
     canvas.addEventListener('pointerleave', () => { this.hover = null; this.dirty = true; });
     canvas.addEventListener('wheel', (e) => this.wheel(e), { passive: false });
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-    canvas.addEventListener('dblclick', (e) => this.dbl(e));
   }
 
   resize() {
@@ -37,45 +42,68 @@ export class Roll {
     this.dpr = dpr;
   }
 
+  get sel() { return this.app.ui.selSet; }
+  get flowing() { return this.pos != null && this.app.settings.flow; }
   get visSteps() { return (this.w - GUT) / this.pps; }
   X(step) { return GUT + (step - this.x0) * this.pps; }
   Y(p) { return HDR + (this.top - p) * this.row; }
   stepAt(x) { return this.x0 + (x - GUT) / this.pps; }
-  pitchAt(y) { return Math.round(this.top - (y - HDR) / this.row + 0.5); }
+  pitchAt(y) { return Math.ceil(this.top - (y - HDR) / this.row); }
 
-  // Fit every synth note vertically (the flow view looks best seeing all voices).
-  fitAll() {
+  noteRange(onlyTrack) {
     let lo = 127, hi = 0;
-    for (const t of this.app.p.tracks) for (const n of t.notes || []) { lo = Math.min(lo, n.p); hi = Math.max(hi, n.p); }
-    if (lo > hi) { lo = 55; hi = 79; }
-    const rows = hi - lo + 4;
-    this.row = Math.max(6, Math.min(16, (this.h - HDR) / rows));
-    this.top = hi + 2;
+    for (const t of this.app.p.tracks) {
+      if (t.kind !== 'synth' || (onlyTrack && t !== onlyTrack)) continue;
+      for (const n of t.notes) { lo = Math.min(lo, n.p); hi = Math.max(hi, n.p); }
+    }
+    return lo > hi ? null : { lo, hi };
+  }
+
+  // View that shows every voice at once (used while playing).
+  playView() {
+    const r = this.noteRange() || { lo: 55, hi: 79 };
+    const row = Math.max(5, Math.min(18, (this.h - HDR - 16) / (r.hi - r.lo + 5)));
+    return { row, top: r.hi + 2.5 };
+  }
+
+  fitAll() {
+    const r = this.noteRange(this.app.track.kind === 'synth' ? this.app.track : null) || this.noteRange() || { lo: 57, hi: 76 };
+    const rows = (this.h - HDR) / this.edit.row;
+    this.edit.top = Math.round((r.lo + r.hi) / 2 + rows / 2);
+    this.x0 = 0;
     this.dirty = true;
   }
 
   centerOn(track) {
-    const ns = track?.notes;
-    if (!ns?.length) return;
-    let lo = 127, hi = 0;
-    for (const n of ns) { lo = Math.min(lo, n.p); hi = Math.max(hi, n.p); }
-    const rows = (this.h - HDR) / this.row;
-    this.top = Math.min(108, Math.round((lo + hi) / 2 + rows / 2));
+    const r = this.noteRange(track);
+    if (!r) return;
+    const rows = (this.h - HDR) / this.edit.row;
+    if (r.lo < this.edit.top - rows + 1 || r.hi > this.edit.top) this.edit.top = Math.round((r.lo + r.hi) / 2 + rows / 2);
     this.dirty = true;
   }
 
   setPos(pos) {
-    if (pos === this.pos) return;
-    this.pos = pos;
-    if (pos != null && this.app.ui.follow && !this.drag) {
-      const want = pos - this.visSteps * 0.3;
-      const total = this.app.p.bars * 16;
-      this.x0 = Math.max(0, Math.min(want, Math.max(0, total - this.visSteps * 0.6)));
+    if (pos !== this.pos) {
+      this.pos = pos;
+      this.dirty = true;
+      if (pos != null && this.app.settings.follow && !this.drag) {
+        const total = this.app.p.bars * 16;
+        const want = pos - this.visSteps * 0.3;
+        this.x0 = Math.max(0, Math.min(want, Math.max(0, total - this.visSteps * 0.6)));
+      }
     }
-    this.dirty = true;
+    // ease the vertical view toward edit or play framing
+    const tv = this.flowing ? this.playView() : this.edit;
+    const dr = tv.row - this.row, dt = tv.top - this.top;
+    if (Math.abs(dr) > 0.01 || Math.abs(dt) > 0.01) {
+      this.row += dr * 0.16; this.top += dt * 0.16;
+      if (Math.abs(dr) < 0.02) this.row = tv.row;
+      if (Math.abs(dt) < 0.02) this.top = tv.top;
+      this.dirty = true;
+    }
   }
 
-  // ---------- interaction ----------
+  // ---------- interaction (editor) ----------
   local(e) { const r = this.cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
 
   noteAt(x, y) {
@@ -84,7 +112,7 @@ export class Roll {
     for (let i = tr.notes.length - 1; i >= 0; i--) {
       const n = tr.notes[i];
       const nx = this.X(n.s), ny = this.Y(n.p), nw = n.l * this.pps;
-      if (x >= nx && x <= nx + nw && y >= ny && y <= ny + this.row) return { n, edge: x > nx + nw - Math.min(7, nw / 3) };
+      if (x >= nx && x <= nx + nw && y >= ny && y <= ny + this.row) return { n, edge: x > nx + nw - Math.max(5, Math.min(10, nw * 0.3)) };
     }
     return null;
   }
@@ -92,7 +120,7 @@ export class Roll {
   down(e) {
     const [x, y] = this.local(e);
     const app = this.app, tr = app.track;
-    this.cv.setPointerCapture(e.pointerId);
+    try { this.cv.setPointerCapture(e.pointerId); } catch { /* synthetic / already released */ }
     if (y < HDR) {
       const bar = Math.floor(this.stepAt(x) / 16);
       if (bar < 0 || bar >= app.p.bars || x < GUT) return;
@@ -100,38 +128,66 @@ export class Roll {
       else app.openChordPicker(bar, e.clientX, e.clientY);
       return;
     }
-    if (x < GUT) { // gutter = audition keyboard
+    if (x < GUT) { // piano keys on the left: audition
       const p = this.pitchAt(y);
       app.live.on(p, 'mouse');
       this.drag = { type: 'gutter', p };
       return;
     }
+    if (this.flowing) return; // stop (or turn off Akış) to edit
     if (tr.kind === 'voice') {
       if (app.voice.take) this.drag = { type: 'take', sx: x, orig: tr.startBar, began: false };
       return;
     }
     if (tr.kind !== 'synth') return;
+    const total = app.p.bars * 16;
     const hit = this.noteAt(x, y);
-    if (e.button === 2 || e.altKey) {
+
+    if (e.button === 2) { // right button: delete what you touch
       this.drag = { type: 'erase', began: false };
       if (hit) this.erase(hit.n);
       return;
     }
     if (hit) {
-      app.ui.sel = hit.n;
-      this.drag = { type: hit.edge ? 'resize' : 'move', n: hit.n, sx: x, sy: y, os: hit.n.s, op: hit.n.p, ol: hit.n.l, began: false };
+      if (e.ctrlKey) { // toggle in selection
+        if (this.sel.has(hit.n)) this.sel.delete(hit.n); else this.sel.add(hit.n);
+        this.dirty = true;
+        return;
+      }
+      if (!this.sel.has(hit.n)) { this.sel.clear(); this.sel.add(hit.n); }
+      app.ui.drawLen = hit.n.l; // like FL: the last touched note sets the length for new ones
+      app.toolsChanged?.();
+      let began = false;
+      if (e.shiftKey && !hit.edge) { // shift-drag = copy
+        app.beginEdit();
+        began = true;
+        const copies = [...this.sel].map((n) => ({ ...n }));
+        tr.notes.push(...copies);
+        const map = new Map([...this.sel].map((n, i) => [n, copies[i]]));
+        hit.n = map.get(hit.n);
+        this.sel.clear();
+        copies.forEach((c) => this.sel.add(c));
+      }
+      this.drag = {
+        type: hit.edge ? 'resize' : 'move', anchor: hit.n, sx: x, sy: y, began,
+        orig: [...this.sel].map((n) => ({ n, s: n.s, p: n.p, l: n.l })),
+      };
       if (!hit.edge) app.preview(hit.n.p);
+    } else if (e.ctrlKey) {
+      this.drag = { type: 'band', sx: x, sy: y, x, y };
     } else {
+      this.sel.clear();
       const s = Math.floor(this.stepAt(x));
       let p = this.pitchAt(y);
       if (app.ui.mode !== 'free') p = snapToScale(p, app.p.key, app.p.scale);
-      if (s < 0 || s >= app.p.bars * 16) return;
+      if (s < 0 || s >= total) { this.dirty = true; return; }
       app.beginEdit();
-      const n = { s, l: Math.min(app.ui.drawLen, app.p.bars * 16 - s), p, v: 0.8 };
+      const n = { s, l: Math.max(1, Math.min(app.ui.drawLen, total - s)), p, v: 0.8 };
       tr.notes.push(n);
-      app.ui.sel = n;
+      this.sel.add(n);
       app.preview(p);
-      this.drag = { type: 'resize', n, sx: x, sy: y, os: n.s, op: n.p, ol: n.l, began: true, created: true };
+      // keep holding to move the new note around, like FL Studio
+      this.drag = { type: 'move', anchor: n, sx: x, sy: y, began: true, orig: [{ n, s: n.s, p: n.p, l: n.l }] };
       app.changed();
     }
     this.dirty = true;
@@ -143,7 +199,7 @@ export class Roll {
     if (i < 0) return;
     if (!this.drag.began) { this.app.beginEdit(); this.drag.began = true; }
     tr.notes.splice(i, 1);
-    if (this.app.ui.sel === n) this.app.ui.sel = null;
+    this.sel.delete(n);
     this.app.changed();
   }
 
@@ -152,8 +208,14 @@ export class Roll {
     this.hover = { x, y };
     const d = this.drag, app = this.app;
     if (!d) {
-      const hit = y > HDR && x > GUT ? this.noteAt(x, y) : null;
-      this.cv.style.cursor = y < HDR ? 'pointer' : hit ? (hit.edge ? 'ew-resize' : 'grab') : app.track.kind === 'synth' || x < GUT ? 'crosshair' : 'default';
+      let cur = 'default';
+      if (y < HDR) cur = x > GUT ? 'pointer' : 'default';
+      else if (x < GUT) cur = 'pointer';
+      else if (!this.flowing && app.track.kind === 'synth') {
+        const hit = this.noteAt(x, y);
+        cur = hit ? (hit.edge ? 'ew-resize' : 'grab') : 'crosshair';
+      }
+      this.cv.style.cursor = cur;
       this.dirty = true;
       return;
     }
@@ -163,6 +225,8 @@ export class Roll {
     } else if (d.type === 'erase') {
       const hit = this.noteAt(x, y);
       if (hit) this.erase(hit.n);
+    } else if (d.type === 'band') {
+      d.x = x; d.y = y;
     } else if (d.type === 'take') {
       const bars = Math.round((x - d.sx) / (this.pps * 16));
       const nb = Math.max(0, Math.min(app.p.bars - 1, d.orig + bars));
@@ -171,26 +235,34 @@ export class Roll {
         app.track.startBar = nb;
         app.changed();
       }
-    } else if (d.type === 'move' || d.type === 'resize') {
-      const n = d.n, total = app.p.bars * 16;
-      const ds = Math.round((x - d.sx) / this.pps);
-      if (d.type === 'move') {
-        let p = d.op + Math.round((d.sy - y) / this.row);
-        if (app.ui.mode !== 'free') p = snapToScale(p, app.p.key, app.p.scale);
-        const s = Math.max(0, Math.min(total - n.l, d.os + ds));
-        if (s !== n.s || p !== n.p) {
-          if (!d.began) { app.beginEdit(); d.began = true; }
-          if (p !== n.p) app.preview(p);
-          n.s = s; n.p = p;
-          app.changed();
-        }
-      } else {
-        const l = Math.max(1, Math.min(total - n.s, d.ol + ds));
-        if (l !== n.l) {
-          if (!d.began) { app.beginEdit(); d.began = true; }
-          n.l = l;
-          app.changed();
-        }
+    } else if (d.type === 'move') {
+      this.cv.style.cursor = 'grabbing';
+      const total = app.p.bars * 16;
+      let ds = Math.round((x - d.sx) / this.pps);
+      let dp = Math.round((d.sy - y) / this.row);
+      // keep the whole selection inside the song
+      for (const o of d.orig) { ds = Math.max(ds, -o.s); ds = Math.min(ds, total - o.l - o.s); }
+      if (d.orig.length === 1 && app.ui.mode !== 'free') {
+        const o = d.orig[0];
+        dp = snapToScale(o.p + dp, app.p.key, app.p.scale) - o.p;
+      }
+      const a = d.orig.find((o) => o.n === d.anchor);
+      if (a && (a.n.s !== a.s + ds || a.n.p !== a.p + dp)) {
+        if (!d.began) { app.beginEdit(); d.began = true; }
+        if (a.n.p !== a.p + dp) app.preview(a.p + dp);
+        for (const o of d.orig) { o.n.s = o.s + ds; o.n.p = Math.max(12, Math.min(115, o.p + dp)); }
+        app.changed();
+      }
+    } else if (d.type === 'resize') {
+      const total = app.p.bars * 16;
+      const dl = Math.round((x - d.sx) / this.pps);
+      const a = d.orig.find((o) => o.n === d.anchor);
+      if (a && a.n.l !== Math.max(1, Math.min(total - a.s, a.l + dl))) {
+        if (!d.began) { app.beginEdit(); d.began = true; }
+        for (const o of d.orig) o.n.l = Math.max(1, Math.min(total - o.n.s, o.l + dl));
+        app.ui.drawLen = a.n.l;
+        app.toolsChanged?.();
+        app.changed();
       }
     }
     this.dirty = true;
@@ -200,31 +272,35 @@ export class Roll {
     const d = this.drag;
     this.drag = null;
     if (d?.type === 'gutter') this.app.live.off(d.p, 'mouse');
-    if (d?.created) this.app.ui.drawLen = d.n.l; // remember last drawn length
+    if (d?.type === 'band') {
+      const x0 = Math.min(d.sx, d.x), x1 = Math.max(d.sx, d.x), y0 = Math.min(d.sy, d.y), y1 = Math.max(d.sy, d.y);
+      for (const n of this.app.track.notes || []) {
+        const nx = this.X(n.s), ny = this.Y(n.p);
+        if (nx < x1 && nx + n.l * this.pps > x0 && ny < y1 && ny + this.row > y0) this.sel.add(n);
+      }
+    }
     try { this.cv.releasePointerCapture(e.pointerId); } catch { /* */ }
     this.dirty = true;
   }
 
-  dbl(e) {
-    const [x, y] = this.local(e);
-    const hit = this.noteAt(x, y);
-    if (hit) { this.drag = { began: false }; this.erase(hit.n); this.drag = null; }
-  }
-
   wheel(e) {
     e.preventDefault();
-    const [x] = this.local(e);
+    const [x, y] = this.local(e);
     if (e.altKey) {
-      this.row = Math.max(6, Math.min(22, this.row * (1 - e.deltaY * 0.0015)));
+      const anchor = this.top - (y - HDR) / this.edit.row;
+      this.edit.row = Math.max(8, Math.min(28, this.edit.row * (1 - e.deltaY * 0.0015)));
+      this.edit.top = anchor + (y - HDR) / this.edit.row;
+      if (!this.flowing) { this.row = this.edit.row; this.top = this.edit.top; }
     } else if (e.ctrlKey) {
       const anchor = this.stepAt(x);
-      this.pps = Math.max(6, Math.min(70, this.pps * (1 - e.deltaY * 0.0015)));
+      this.pps = Math.max(6, Math.min(80, this.pps * (1 - e.deltaY * 0.0015)));
       this.x0 = Math.max(0, anchor - (x - GUT) / this.pps);
     } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-      const d = e.shiftKey ? e.deltaY : e.deltaX;
-      this.x0 = Math.max(0, Math.min(this.app.p.bars * 16 - 4, this.x0 + d / this.pps));
+      const dd = e.shiftKey ? e.deltaY : e.deltaX;
+      this.x0 = Math.max(0, Math.min(this.app.p.bars * 16 - 4, this.x0 + dd / this.pps));
     } else {
-      this.top = Math.max(40, Math.min(108, this.top + Math.sign(e.deltaY) * -3));
+      this.edit.top = Math.max(30, Math.min(118, this.edit.top + Math.sign(e.deltaY) * -3));
+      if (!this.flowing) this.top = this.edit.top;
     }
     this.dirty = true;
   }
@@ -233,207 +309,265 @@ export class Roll {
   draw() {
     if (!this.dirty) return;
     this.dirty = false;
-    const g = this.g, app = this.app, p = app.p, w = this.w, h = this.h;
+    const g = this.g, w = this.w, h = this.h;
     g.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     g.fillStyle = '#07060d';
     g.fillRect(0, 0, w, h);
-    const total = p.bars * 16;
-    const s0 = Math.max(0, Math.floor(this.x0)), s1 = Math.ceil(this.x0 + this.visSteps);
     const lo = Math.floor(this.top - (h - HDR) / this.row) - 1;
+    const hi = Math.ceil(this.top) + 1;
+    if (this.flowing) this.drawPlay(lo, hi);
+    else this.drawEdit(lo, hi);
+    this.drawGutter(lo, hi);
+    this.drawHeader();
+  }
 
-    const grid = app.settings.grid;
-    // rows (only with the grid on: off = clean dark background, just faint bar lines)
-    if (grid) for (let m = this.top; m >= lo; m--) {
-      const y = this.Y(m);
-      const pc = mod12(m - p.key);
-      if (pc === 0) g.fillStyle = 'rgba(255,70,170,0.07)';
-      else if (inScale(m, p.key, p.scale)) g.fillStyle = 'rgba(255,255,255,0.028)';
-      else g.fillStyle = 'rgba(0,0,0,0.25)';
-      g.fillRect(GUT, y, w - GUT, this.row);
-      g.fillStyle = 'rgba(255,255,255,0.035)';
-      g.fillRect(GUT, y + this.row - 1, w - GUT, 1);
-    }
-    // columns
-    for (let s = s0; s <= Math.min(s1, total); s++) {
+  drawColumns(strong) {
+    const g = this.g, total = this.app.p.bars * 16;
+    const s0 = Math.max(0, Math.floor(this.x0)), s1 = Math.min(total, Math.ceil(this.x0 + this.visSteps));
+    for (let s = s0; s <= s1; s++) {
       const x = Math.round(this.X(s)) + 0.5;
-      if (!grid) { if (s % 16) continue; g.fillStyle = 'rgba(255,255,255,0.045)'; }
-      else if (s % 16 === 0) g.fillStyle = 'rgba(255,255,255,0.16)';
+      if (s % 16 === 0) g.fillStyle = strong ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.045)';
+      else if (!strong) continue;
       else if (s % 4 === 0) g.fillStyle = 'rgba(255,255,255,0.07)';
-      else if (this.pps >= 12) g.fillStyle = 'rgba(255,255,255,0.025)';
+      else if (this.pps >= 12) g.fillStyle = 'rgba(255,255,255,0.028)';
       else continue;
-      g.fillRect(x, HDR, 1, h - HDR);
+      g.fillRect(x, HDR, 1, this.h - HDR);
     }
-    if (this.X(total) < w) {
-      g.fillStyle = 'rgba(5,4,10,0.75)';
-      g.fillRect(this.X(total), HDR, w - this.X(total), h - HDR);
+    const xe = this.X(total);
+    if (xe < this.w) { g.fillStyle = 'rgba(3,2,8,0.75)'; g.fillRect(xe, HDR, this.w - xe, this.h - HDR); }
+  }
+
+  drawRows(lo, hi, clean) {
+    if (clean) return; // play view without grid: pure dark background
+    const g = this.g, p = this.app.p, scaleOn = this.app.ui.mode !== 'free';
+    for (let m = hi; m >= lo; m--) {
+      const y = this.Y(m);
+      g.fillStyle = BLACK.has(mod12(m)) ? '#0a0911' : '#100e19';
+      g.fillRect(GUT, y, this.w - GUT, this.row);
+      if (mod12(m - p.key) === 0) { g.fillStyle = 'rgba(255,70,170,0.07)'; g.fillRect(GUT, y, this.w - GUT, this.row); }
+      else if (scaleOn && inScale(m, p.key, p.scale)) { g.fillStyle = 'rgba(255,255,255,0.022)'; g.fillRect(GUT, y, this.w - GUT, this.row); }
+      g.fillStyle = mod12(m) === 0 ? 'rgba(255,255,255,0.09)' : 'rgba(255,255,255,0.03)';
+      g.fillRect(GUT, y + this.row - 1, this.w - GUT, 1);
     }
+  }
 
-    const pos = this.pos;
-    const flow = app.ui.flow;
-    const synths = p.tracks.filter((t) => t.kind === 'synth');
-    const active = app.track;
-
+  drawEdit(lo, hi) {
+    const app = this.app, active = app.track;
+    this.drawRows(lo, hi, false);
+    this.drawColumns(true);
     if (active.kind === 'voice') this.drawTake(active);
+    for (const t of app.p.tracks) if (t.kind === 'synth' && t !== active) this.drawBlocks(t, false);
+    if (active.kind === 'synth') this.drawBlocks(active, true);
 
-    for (const t of synths) {
-      if (t === active) continue;
-      if (flow) this.drawFlow(t, 0.4, pos);
-      else this.drawBlocks(t, false, pos);
-    }
-    if (active.kind === 'synth') {
-      if (flow) this.drawFlow(active, 1, pos);
-      else this.drawBlocks(active, true, pos);
-    }
-
-    // playhead + labels
-    if (pos != null) {
-      const x = this.X(pos);
-      const grd = g.createLinearGradient(0, HDR, 0, h);
-      grd.addColorStop(0, 'rgba(255,255,255,0.9)');
-      grd.addColorStop(1, 'rgba(255,255,255,0.15)');
-      g.fillStyle = grd;
-      g.fillRect(Math.round(x), HDR, 1.5, h - HDR);
-      const sounding = [];
-      for (const t of synths) {
-        if (t.mute) continue;
-        for (const n of t.notes) if (n.s <= pos && pos < n.s + n.l) sounding.push({ n, t });
-      }
-      sounding.sort((a, b) => b.n.p - a.n.p);
-      let lastY = -99;
-      g.font = `600 12px ${FONT}`;
-      for (const { n, t } of sounding) {
-        const y = this.Y(n.p) + this.row / 2;
-        g.fillStyle = t.color;
-        g.globalAlpha = 0.25;
-        g.beginPath(); g.arc(x, y, 7, 0, Math.PI * 2); g.fill();
-        g.globalAlpha = 1;
-        g.beginPath(); g.arc(x, y, 3.5, 0, Math.PI * 2); g.fill();
-        if (y - lastY > 13) {
-          g.fillText(midiName(n.p, app.flat), x + 10, y + 4);
-          lastY = y;
-        }
+    const g = this.g;
+    // ghost of the note a click would place
+    const hv = this.hover;
+    if (hv && !this.drag && active.kind === 'synth' && hv.x > GUT && hv.y > HDR && !this.noteAt(hv.x, hv.y)) {
+      const s = Math.floor(this.stepAt(hv.x));
+      let p = this.pitchAt(hv.y);
+      if (app.ui.mode !== 'free') p = snapToScale(p, app.p.key, app.p.scale);
+      if (s >= 0 && s < app.p.bars * 16) {
+        const x = this.X(s), y = this.Y(p), wd = app.ui.drawLen * this.pps;
+        g.fillStyle = active.color;
+        g.globalAlpha = 0.22;
+        roundRect(g, x + 0.5, y + 1, wd - 1.5, this.row - 2, 3); g.fill();
+        g.globalAlpha = 0.7;
+        g.strokeStyle = active.color; g.setLineDash([3, 3]); g.lineWidth = 1;
+        roundRect(g, x + 0.5, y + 1, wd - 1.5, this.row - 2, 3); g.stroke();
+        g.setLineDash([]); g.globalAlpha = 1;
       }
     }
-
-    if (active.kind === 'drums') {
-      g.fillStyle = 'rgba(169,139,255,0.8)';
-      g.font = `500 13px ${FONT}`;
-      g.textAlign = 'center';
-      g.fillText('Davul düzeni alttaki panelde', GUT + (w - GUT) / 2, HDR + 28);
-      g.textAlign = 'left';
+    const d = this.drag;
+    if (d?.type === 'band') {
+      g.fillStyle = 'rgba(255,79,176,0.1)'; g.strokeStyle = 'rgba(255,79,176,0.8)'; g.lineWidth = 1;
+      g.fillRect(Math.min(d.sx, d.x), Math.min(d.sy, d.y), Math.abs(d.x - d.sx), Math.abs(d.y - d.sy));
+      g.strokeRect(Math.min(d.sx, d.x) + 0.5, Math.min(d.sy, d.y) + 0.5, Math.abs(d.x - d.sx), Math.abs(d.y - d.sy));
     }
-
-    this.drawGutter(lo);
-    this.drawHeader(s0, s1, total);
+    if (this.pos != null) {
+      const x = this.X(this.pos);
+      g.fillStyle = 'rgba(255,255,255,0.85)';
+      g.fillRect(Math.round(x), HDR, 1.5, this.h - HDR);
+    }
+    if (active.kind === 'drums') this.centerText('Davul düzeni Davul panelinde · Numpad 1–6 ile çal', 'rgba(169,139,255,0.8)');
   }
 
-  drawBlocks(t, isActive, pos) {
-    const g = this.g, pps = this.pps, sel = this.app.ui.sel;
-    const xMin = GUT - 4, xMax = this.w;
+  centerText(txt, color) {
+    const g = this.g;
+    g.fillStyle = color;
+    g.font = `500 13px ${FONT}`;
+    g.textAlign = 'center';
+    g.fillText(txt, GUT + (this.w - GUT) / 2, HDR + 30);
+    g.textAlign = 'left';
+  }
+
+  drawBlocks(t, isActive) {
+    const g = this.g, pps = this.pps, row = this.row, sel = this.sel;
     for (const n of t.notes) {
-      const x = this.X(n.s), w = n.l * pps;
-      if (x + w < xMin || x > xMax) continue;
+      const x = this.X(n.s), wd = n.l * pps;
+      if (x + wd < GUT - 4 || x > this.w) continue;
       const y = this.Y(n.p);
-      if (y < HDR - this.row || y > this.h) continue;
-      const on = pos != null && n.s <= pos && pos < n.s + n.l;
+      if (y < HDR - row || y > this.h) continue;
+      const on = this.pos != null && n.s <= this.pos && this.pos < n.s + n.l;
       g.fillStyle = t.color;
-      if (isActive) {
-        g.globalAlpha = on ? 0.35 : 0.14;
-        roundRect(g, x - 2, y - 2, w + 3, this.row + 3, 5); g.fill();
-        g.globalAlpha = 0.55 + 0.45 * (n.v ?? 0.8);
-        roundRect(g, x + 0.5, y + 1, w - 1.5, this.row - 2, 3); g.fill();
+      if (!isActive) {
+        g.globalAlpha = on ? 0.4 : 0.16;
+        roundRect(g, x + 0.5, y + 2, wd - 1.5, row - 4, 2); g.fill();
         g.globalAlpha = 1;
-        if (n === sel) { g.strokeStyle = '#fff'; g.lineWidth = 1.5; roundRect(g, x + 0.5, y + 1, w - 1.5, this.row - 2, 3); g.stroke(); }
-        if (w > 30 && this.pps >= 14) {
-          g.fillStyle = 'rgba(10,6,20,0.75)';
-          g.font = `600 9px ${FONT}`;
-          g.fillText(midiName(n.p, this.app.flat), x + 4, y + this.row - 3.5);
-        }
-      } else {
-        g.globalAlpha = on ? 0.45 : 0.17;
-        roundRect(g, x + 0.5, y + 2, w - 1.5, this.row - 4, 2); g.fill();
-        g.globalAlpha = 1;
+        continue;
+      }
+      const s = sel.has(n);
+      g.globalAlpha = (s ? 1 : 0.82) * (0.6 + 0.4 * (n.v ?? 0.8)) + (on ? 0.15 : 0);
+      roundRect(g, x + 0.5, y + 1, wd - 1.5, row - 2, 3); g.fill();
+      g.globalAlpha = 1;
+      g.fillStyle = 'rgba(255,255,255,0.28)';
+      g.fillRect(x + 2, y + 2, Math.max(0, wd - 5), 1); // top highlight
+      g.fillStyle = 'rgba(0,0,0,0.28)';
+      g.fillRect(x + wd - 4, y + 3, 2, row - 6); // stretch handle
+      if (s) { g.strokeStyle = '#fff'; g.lineWidth = 1.5; roundRect(g, x + 0.5, y + 1, wd - 1.5, row - 2, 3); g.stroke(); }
+      if (wd > 28 && row >= 12) {
+        g.fillStyle = 'rgba(12,6,20,0.8)';
+        g.font = `600 ${Math.min(11, row - 5)}px ${FONT}`;
+        g.fillText(midiName(n.p, this.app.flat), x + 5, y + row / 2 + 3.5);
       }
     }
   }
 
-  // Notes as continuous glowing lines that bend into the next chord, like voice leading.
-  drawFlow(t, alpha, pos) {
-    const g = this.g, pps = this.pps;
+  // ---------- play view: smooth flowing lines ----------
+  // Link each note to the note it glides into (same voice index in the next chord).
+  chains(t) {
     const groups = new Map();
     for (const n of t.notes) {
       if (!groups.has(n.s)) groups.set(n.s, []);
       groups.get(n.s).push(n);
     }
     for (const arr of groups.values()) arr.sort((a, b) => a.p - b.p);
-    const path = new Path2D();
-    const xMax = this.w;
+    const next = new Map(), prev = new Map();
     for (const [s, arr] of groups) {
       arr.forEach((n, i) => {
-        const xs = this.X(s), xe = this.X(s + n.l);
-        if (xe < GUT - 40 || xs > xMax) return;
-        const y = this.Y(n.p) + this.row / 2;
         const nxt = groups.get(s + n.l);
-        path.moveTo(xs, y);
-        if (nxt) {
-          const j = arr.length === 1 ? nearest(nxt, n.p) : Math.round((i * (nxt.length - 1)) / (arr.length - 1));
-          const y2 = this.Y(nxt[j].p) + this.row / 2;
-          const cw = Math.min(pps * 1.6, (xe - xs) * 0.45);
-          path.lineTo(xe - cw, y);
-          path.bezierCurveTo(xe - cw * 0.45, y, xe - cw * 0.55, y2, xe, y2);
-        } else path.lineTo(xe - 1, y);
+        if (!nxt) return;
+        const j = arr.length === 1 ? nearest(nxt, n.p) : Math.round((i * (nxt.length - 1)) / (arr.length - 1));
+        const m = nxt[j];
+        next.set(n, m);
+        if (!prev.has(m)) prev.set(m, n);
       });
     }
-    g.lineCap = 'round';
-    if (pos == null) {
-      g.strokeStyle = t.color;
-      g.globalAlpha = 0.12 * alpha; g.lineWidth = 7; g.stroke(path);
-      g.globalAlpha = 0.75 * alpha; g.lineWidth = 2; g.stroke(path);
-    } else {
-      const px = this.X(pos);
-      // future: faint dotted guide that fades out to the right
-      g.save();
-      g.beginPath(); g.rect(px, HDR, this.w - px, this.h - HDR); g.clip();
-      const fg = g.createLinearGradient(px, 0, this.w, 0);
-      fg.addColorStop(0, rgba(t.color, 0.42 * alpha));
-      fg.addColorStop(1, rgba(t.color, 0.04 * alpha));
-      g.strokeStyle = fg;
-      g.setLineDash([2, 6]);
-      g.lineWidth = 1.4; g.stroke(path);
-      g.restore();
-      // past: a comet trail that slowly dies out behind the playhead (like a contrail)
-      const len = ({ short: 0.16, mid: 0.32, long: 0.6 }[this.app.settings.trail] ?? 0.32) * (this.w - GUT);
-      const x0 = px - len;
-      g.save();
-      g.beginPath(); g.rect(Math.max(GUT, x0), HDR, px - Math.max(GUT, x0), this.h - HDR); g.clip();
-      const glow = g.createLinearGradient(x0, 0, px, 0);
-      glow.addColorStop(0, rgba(t.color, 0));
-      glow.addColorStop(0.7, rgba(t.color, 0.08 * alpha));
-      glow.addColorStop(1, rgba(t.color, 0.3 * alpha));
-      g.strokeStyle = glow; g.lineWidth = 11; g.stroke(path);
-      const core = g.createLinearGradient(x0, 0, px, 0);
-      core.addColorStop(0, rgba(t.color, 0));
-      core.addColorStop(0.55, rgba(t.color, 0.45 * alpha));
-      core.addColorStop(1, rgba(t.color, alpha));
-      g.strokeStyle = core; g.lineWidth = 2.6; g.stroke(path);
-      g.restore();
+    return { next, prev };
+  }
+
+  yOf(p) { return this.Y(p) + this.row / 2; }
+
+  flowPath(t, ch) {
+    const path = new Path2D(), pps = this.pps;
+    const half = (n) => Math.min(n.l * 0.5, HALF_MAX) * pps;
+    const minX = GUT - 200, maxX = this.w + 200;
+    for (const head of t.notes) {
+      if (ch.prev.has(head)) continue;
+      let n = head, yn = this.yOf(n.p);
+      let started = false;
+      for (let guard = 0; guard < 4096; guard++) {
+        const xs = this.X(n.s), xe = this.X(n.s + n.l);
+        const m = ch.next.get(n);
+        if (xe < minX && m) { n = m; yn = this.yOf(n.p); continue; }
+        if (!started) { path.moveTo(Math.max(xs, minX), yn); started = true; }
+        if (!m) { path.lineTo(xe, yn); break; }
+        const wa = half(n), wb = half(m), ym = this.yOf(m.p);
+        path.lineTo(xe - wa, yn);
+        if (ym === yn) path.lineTo(xe + wb, ym);
+        else for (let k = 1; k <= 12; k++) { const u = k / 12; path.lineTo(xe - wa + (wa + wb) * u, yn + (ym - yn) * ease(u)); }
+        if (xe > maxX) break;
+        n = m; yn = ym;
+      }
     }
-    g.globalAlpha = 1;
+    return path;
+  }
+
+  // y of a sounding note's line at the playhead (follows the glide, so dots never jump)
+  yAt(n, ch, pos) {
+    const half = (x) => Math.min(x.l * 0.5, HALF_MAX);
+    const yn = this.yOf(n.p), e = n.s + n.l;
+    const m = ch.next.get(n), p = ch.prev.get(n);
+    if (m && pos > e - half(n)) return yn + (this.yOf(m.p) - yn) * ease((pos - (e - half(n))) / (half(n) + half(m)));
+    if (p && pos < n.s + half(n)) { const yp = this.yOf(p.p); return yp + (yn - yp) * ease((pos - (n.s - half(p))) / (half(p) + half(n))); }
+    return yn;
+  }
+
+  drawPlay(lo, hi) {
+    const app = this.app, g = this.g, pos = this.pos;
+    const grid = app.settings.grid;
+    this.drawRows(lo, hi, !grid);
+    this.drawColumns(grid);
+    const synths = app.p.tracks.filter((t) => t.kind === 'synth' && t.notes.length);
+    const active = app.track;
+    const chains = new Map(synths.map((t) => [t, this.chains(t)]));
+    for (const t of synths) if (t !== active) this.drawFlow(t, chains.get(t), t.mute ? 0.15 : 0.55);
+    if (chains.has(active)) this.drawFlow(active, chains.get(active), active.mute ? 0.2 : 1);
+
+    // playhead + one glowing dot per sounding voice, riding its line
+    const x = this.X(pos);
+    const grd = g.createLinearGradient(0, HDR, 0, this.h);
+    grd.addColorStop(0, 'rgba(255,255,255,0.85)');
+    grd.addColorStop(1, 'rgba(255,255,255,0.1)');
+    g.fillStyle = grd;
+    g.fillRect(Math.round(x), HDR, 1.5, this.h - HDR);
+    const dots = [];
+    for (const t of synths) {
+      if (t.mute) continue;
+      const ch = chains.get(t);
+      for (const n of t.notes) if (n.s <= pos && pos < n.s + n.l) dots.push({ n, t, y: this.yAt(n, ch, pos) });
+    }
+    dots.sort((a, b) => a.y - b.y);
+    let lastY = -99;
+    g.font = `600 12px ${FONT}`;
+    for (const { n, t, y } of dots) {
+      g.fillStyle = rgba(t.color, 0.22);
+      g.beginPath(); g.arc(x, y, 8, 0, Math.PI * 2); g.fill();
+      g.fillStyle = t.color;
+      g.beginPath(); g.arc(x, y, 3.6, 0, Math.PI * 2); g.fill();
+      if (y - lastY > 13) { g.fillText(midiName(n.p, app.flat), x + 11, y + 4); lastY = y; }
+    }
+    if (active.kind === 'voice') this.drawTake(active);
+  }
+
+  drawFlow(t, ch, alpha) {
+    const g = this.g, pos = this.pos;
+    const path = this.flowPath(t, ch);
+    g.lineCap = 'round';
+    g.lineJoin = 'round';
+    const px = this.X(pos);
+    // ahead: faint dotted guide that fades to the right
+    g.save();
+    g.beginPath(); g.rect(px, HDR, this.w - px, this.h - HDR); g.clip();
+    const fg = g.createLinearGradient(px, 0, this.w, 0);
+    fg.addColorStop(0, rgba(t.color, 0.4 * alpha));
+    fg.addColorStop(1, rgba(t.color, 0.03 * alpha));
+    g.strokeStyle = fg;
+    g.setLineDash([2, 6]);
+    g.lineWidth = 1.4; g.stroke(path);
+    g.restore();
+    // behind: a comet trail that slowly dies out
+    const len = ({ short: 0.16, mid: 0.32, long: 0.6 }[this.app.settings.trail] ?? 0.32) * (this.w - GUT);
+    const x0 = px - len;
+    g.save();
+    g.beginPath(); g.rect(Math.max(GUT, x0), HDR, px - Math.max(GUT, x0), this.h - HDR); g.clip();
+    const glow = g.createLinearGradient(x0, 0, px, 0);
+    glow.addColorStop(0, rgba(t.color, 0));
+    glow.addColorStop(0.7, rgba(t.color, 0.08 * alpha));
+    glow.addColorStop(1, rgba(t.color, 0.3 * alpha));
+    g.strokeStyle = glow; g.lineWidth = 11; g.stroke(path);
+    const core = g.createLinearGradient(x0, 0, px, 0);
+    core.addColorStop(0, rgba(t.color, 0));
+    core.addColorStop(0.55, rgba(t.color, 0.45 * alpha));
+    core.addColorStop(1, rgba(t.color, alpha));
+    g.strokeStyle = core; g.lineWidth = 2.6; g.stroke(path);
+    g.restore();
     g.setLineDash([]);
   }
 
   drawTake(tr) {
     const app = this.app, take = app.voice.take, g = this.g;
     const midY = HDR + (this.h - HDR) / 2;
-    g.font = `500 13px ${FONT}`;
-    g.textAlign = 'center';
-    if (!take) {
-      g.fillStyle = 'rgba(166,232,58,0.75)';
-      g.fillText('Henüz kayıt yok. Alttaki Mikrofon panelinden kaydet.', GUT + (this.w - GUT) / 2, midY);
-      g.textAlign = 'left';
-      return;
-    }
-    g.textAlign = 'left';
+    if (!take) { this.centerText('Henüz kayıt yok. Mikrofon panelinden kaydet.', 'rgba(166,232,58,0.75)'); return; }
     const steps = app.takeSteps();
     const peaks = app.takePeaks(800);
     const x0 = this.X(tr.startBar * 16), x1 = this.X(tr.startBar * 16 + steps);
@@ -446,54 +580,56 @@ export class Roll {
       const v = peaks[Math.floor(((x - x0) / (x1 - x0)) * peaks.length)] || 0;
       g.fillRect(x, midY - v * hh, 1.4, Math.max(1, v * hh * 2));
     }
-    g.fillStyle = 'rgba(255,255,255,0.6)';
-    g.font = `500 11px ${FONT}`;
-    g.fillText('Sürükle: kaydın başladığı ölçüyü değiştir', Math.max(GUT + 6, x0 + 8), midY - hh - 14);
+    if (!this.flowing) {
+      g.fillStyle = 'rgba(255,255,255,0.6)';
+      g.font = `500 11px ${FONT}`;
+      g.fillText('Sürükle: kaydın başladığı ölçüyü değiştir', Math.max(GUT + 6, x0 + 8), midY - hh - 14);
+    }
   }
 
-  drawGutter(lo) {
-    const g = this.g, p = this.app.p;
-    const grid = this.app.settings.grid;
-    g.fillStyle = grid ? '#0c0a16' : '#07060d';
+  // Vertical piano on the left (click to hear a note).
+  drawGutter(lo, hi) {
+    const g = this.g, app = this.app, row = this.row;
+    g.fillStyle = '#07060d';
     g.fillRect(0, HDR, GUT, this.h - HDR);
-    g.font = `500 10px ${FONT}`;
-    for (let m = this.top; m >= lo; m--) {
+    const lit = new Set(app.live.notes());
+    const hv = this.hover && this.hover.y > HDR && !this.drag ? this.pitchAt(this.hover.y) : null;
+    const showKeys = !this.flowing && row >= 7;
+    g.font = `600 ${Math.min(10, Math.max(8, row - 5))}px ${FONT}`;
+    for (let m = hi; m >= lo; m--) {
       const y = this.Y(m);
-      if (grid) {
-        const black = [1, 3, 6, 8, 10].includes(mod12(m));
-        g.fillStyle = black ? '#1a1726' : '#2a2638';
-        g.fillRect(GUT - 14, y + 1, 12, this.row - 2);
+      const black = BLACK.has(mod12(m));
+      if (showKeys) {
+        if (lit.has(m)) g.fillStyle = app.track.color;
+        else if (m === hv) g.fillStyle = black ? '#3a3350' : '#ffffff';
+        else g.fillStyle = black ? '#17141f' : '#c9c5d6';
+        g.fillRect(black ? 0 : 0, y + 0.5, black ? GUT * 0.62 : GUT - 3, row - 1);
       }
-      if (mod12(m) === 0 || (grid && mod12(m - p.key) === 0)) {
-        g.fillStyle = grid && mod12(m - p.key) === 0 ? '#ff7ac8' : '#5f5a78';
-        g.fillText(midiName(m, this.app.flat), 6, y + this.row - 3);
+      if (mod12(m) === 0) {
+        g.fillStyle = showKeys ? '#4b4560' : '#5f5a78';
+        g.fillText('C' + (Math.floor(m / 12) - 1), GUT - 24, y + row / 2 + 3.5);
       }
-    }
-    const hv = this.hover;
-    if (hv && hv.y > HDR && !this.drag) {
-      const m = this.pitchAt(hv.y), y = this.Y(m);
-      g.fillStyle = 'rgba(255,255,255,0.06)';
-      g.fillRect(GUT, y, this.w - GUT, this.row);
-      if (hv.x < GUT || this.app.track.kind === 'synth') {
-        g.fillStyle = '#fff';
-        g.fillText(midiName(m, this.app.flat), 6, y + this.row - 3);
-      }
-    }
-    if (grid) {
-      g.fillStyle = 'rgba(255,255,255,0.06)';
-      g.fillRect(GUT - 1, HDR, 1, this.h - HDR);
     }
   }
 
-  drawHeader(s0, s1, total) {
-    const g = this.g, app = this.app, p = app.p;
-    g.fillStyle = '#0b0915';
+  drawHeader() {
+    const g = this.g, app = this.app, p = app.p, total = p.bars * 16;
+    g.fillStyle = '#09080f';
     g.fillRect(0, 0, this.w, HDR);
     g.fillStyle = 'rgba(255,255,255,0.06)';
     g.fillRect(0, HDR - 1, this.w, 1);
     g.fillRect(GUT, 22, this.w - GUT, 1);
+    const loop = app.transport?.loop;
+    if (loop) {
+      const a = Math.max(GUT, this.X(loop.a)), b = Math.min(this.w, this.X(loop.b));
+      if (b > a) {
+        g.fillStyle = app.rec?.on ? 'rgba(255,77,94,0.22)' : 'rgba(255,79,176,0.14)';
+        g.fillRect(a, 0, b - a, 22);
+      }
+    }
     const curBar = this.pos != null ? Math.floor(this.pos / 16) : -1;
     const hv = this.hover;
+    const s0 = Math.max(0, Math.floor(this.x0)), s1 = Math.ceil(this.x0 + this.visSteps);
     for (let b = Math.floor(s0 / 16); b * 16 <= Math.min(s1, total - 1); b++) {
       const x = this.X(b * 16), bw = 16 * this.pps;
       if (x + bw < GUT) continue;
@@ -522,11 +658,11 @@ export class Roll {
         g.font = `500 12px ${FONT}`;
         g.fillText('+ akor', x + 6, 41);
       }
-      g.fillStyle = 'rgba(255,255,255,0.12)';
+      g.fillStyle = 'rgba(255,255,255,0.1)';
       g.fillRect(Math.round(x), 0, 1, HDR);
       g.restore();
     }
-    g.fillStyle = '#0b0915';
+    g.fillStyle = '#09080f';
     g.fillRect(0, 0, GUT, HDR);
     g.fillStyle = '#6f6a88';
     g.font = `500 10px ${FONT}`;

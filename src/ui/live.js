@@ -55,10 +55,19 @@ export class Live {
     const midis = this.expand(midi);
     const handles = midis.map((m) => e.playNote(target, m, now, null, vel));
     const rec = { midis, handles, vel, track: target };
+    const r = app.recInfo?.();
     const pos = app.transport.position();
-    if (app.ui.capture && pos != null) rec.start = Math.round(pos) % (app.p.bars * 16);
+    if (r && pos != null && tr.kind === 'synth') rec.start = this.snap(pos, r);
     this.held.set(id, rec);
     app.liveChanged();
+  }
+
+  // Quantize a playhead position into the record loop.
+  snap(pos, r) {
+    let s = Math.round(pos / r.q) * r.q;
+    if (s >= r.b) s = r.a;
+    if (s < r.a) s = r.a;
+    return s;
   }
 
   off(midi, src = 'k') {
@@ -68,14 +77,15 @@ export class Live {
     this.held.delete(id);
     const app = this.app, now = app.engine.ctx.currentTime;
     for (const h of rec.handles) h.release(now);
-    if (rec.start != null) {
-      const total = app.p.bars * 16;
+    const r = app.recInfo?.();
+    if (rec.start != null && r) {
       const pos = app.transport.position();
       if (pos != null) {
-        let l = Math.round(pos) - rec.start;
-        if (l <= 0) l += total;
-        l = Math.max(1, Math.min(l, total - rec.start));
-        app.beginEdit();
+        let len = pos - rec.start;
+        if (len < -r.q / 2) len += r.b - r.a; // released after the loop wrapped
+        let l = Math.max(r.q, Math.round(len / r.q) * r.q);
+        l = Math.min(l, r.b - rec.start);
+        // history is pushed once per loop pass by the recorder, not per note
         for (const m of rec.midis) rec.track.notes.push({ s: rec.start, l, p: m, v: rec.vel });
         app.changed();
       }
@@ -90,10 +100,10 @@ export class Live {
     const dr = app.p.tracks.find((t) => t.kind === 'drums');
     app.engine.drum(dr, row, app.engine.ctx.currentTime, vel);
     const pos = app.transport.position();
-    if (app.ui.capture && pos != null) {
-      const s = Math.round(pos) % 16;
+    const r = app.recInfo?.();
+    if (r && pos != null) {
+      const s = this.snap(pos, r) % 16;
       if (!dr.pattern[row][s]) {
-        app.beginEdit();
         dr.pattern[row][s] = 1;
         app.changed();
         app.drumsChanged?.();

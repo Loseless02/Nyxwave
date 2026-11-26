@@ -41,7 +41,8 @@ const settings = loadSettings();
 const app = {
   p: load(),
   settings,
-  ui: { active: 'lead', mode: 'scale', octave: 4, drawLen: 2, capture: false, sel: null, style: 'drive', withSong: true, drumRow: 'kick', fxOpen: false },
+  ui: { active: 'lead', mode: 'scale', octave: 4, drawLen: 2, selSet: new Set(), style: 'drive', withSong: true, drumRow: 'kick', fxOpen: false },
+  rec: { on: false, a: 0, b: 32 },
   hist: new History(),
   engine: null,
   transport: null,
@@ -67,8 +68,14 @@ app.ensureAudio = () => {
     app.voice = new Voice(app.engine, () => app.vtrack());
     app.transport = new Transport(app.engine, () => app.p, {
       onStart: (from, t) => { app.lastStart = t; app.voice.schedule(t, from, stepDur(app.p, app.engine.slow)); },
-      onLoop: (t) => app.voice.schedule(t, 0, stepDur(app.p, app.engine.slow)),
-      onStop: () => app.voice.stopPlayback(),
+      onLoop: (t, step) => {
+        app.voice.schedule(t, step, stepDur(app.p, app.engine.slow));
+        if (app.rec.on) app.beginEdit(); // every loop pass is one undo step
+      },
+      onStep: (step, t) => {
+        if (app.rec.on && settings.rec.metro && step % 4 === 0) app.engine.click(t, step % 16 === 0);
+      },
+      onStop: () => { app.voice.stopPlayback(); if (app.rec.on) { app.rec.on = false; renderRec(); } },
     });
     app.live.connectMidi();
   }
@@ -92,7 +99,9 @@ app.preview = (midi) => {
   app.engine.playNote(tr, midi, app.engine.ctx.currentTime, 0.22, 0.75);
 };
 app.seek = (step) => { app.ensureAudio(); stopRecIfAny(); app.transport.play(step); renderPlay(); };
-app.liveChanged = () => { pianoDirty = true; };
+app.liveChanged = () => { pianoDirty = true; roll.dirty = true; };
+app.recInfo = () => (app.rec.on ? { a: app.rec.a, b: app.rec.b, q: settings.rec.q } : null);
+app.toolsChanged = () => seg($('#len'), app.ui.drawLen, (v) => { app.ui.drawLen = +v; app.toolsChanged(); });
 app.drumsChanged = () => renderDrums();
 app.takeSteps = () => {
   const t = app.voice?.take;
@@ -117,6 +126,7 @@ app.takePeaks = (n) => {
 
 app.live = new Live(app);
 const roll = new Roll($('#roll'), app);
+app.roll = roll;
 
 // ---------------------------------------------------------------- panels
 let scene = null, sceneCtl = null;
@@ -210,17 +220,74 @@ function renderHeader() {
   $('#key').replaceChildren(...KEY_NAMES.map((n, i) => h('option', { value: i, selected: i === p.key }, n)));
   $('#scale').replaceChildren(...Object.entries(SCALES).map(([id, s]) => h('option', { value: id, selected: id === p.scale }, s.name)));
   $('#bars').value = String(p.bars);
-  $('#capture').setAttribute('aria-pressed', String(app.ui.capture));
+  renderRec();
   renderPlay();
 }
 
 $('#play').onclick = togglePlay;
-$('#capture').onclick = () => toggleCapture();
-function toggleCapture() {
-  app.ui.capture = !app.ui.capture;
-  $('#capture').setAttribute('aria-pressed', String(app.ui.capture));
-  toast(app.ui.capture ? 'Yakala açık: çalarken bastıkların notaya yazılır' : 'Yakala kapalı');
+
+// ---- loop recording, like a MIDI keyboard recorder ----
+// Count-in, then a short loop keeps repeating; whatever you play is written in and
+// heard on the next pass. Switch channels while it runs to layer the next part.
+function renderRec() {
+  const b = $('#rec');
+  b.setAttribute('aria-pressed', String(app.rec.on));
+  b.querySelector('span:last-child').textContent = app.rec.on ? 'Kayıtta' : 'Kayıt';
 }
+function toggleRecord() { if (app.rec.on) stopRecord(); else startRecord(); }
+function startRecord() {
+  app.ensureAudio();
+  stopRecIfAny();
+  const o = settings.rec, total = app.p.bars * 16;
+  const a = Math.min((o.start || 0) * 16, total - 16);
+  const len = o.bars ? Math.min(o.bars * 16, total - a) : total - a;
+  app.rec = { on: true, a, b: a + len };
+  app.beginEdit();
+  const tp = app.transport;
+  if (tp.playing) {
+    tp.loop = { a, b: a + len };
+    if (tp.step < a || tp.step >= a + len) tp.play(a);
+  } else {
+    tp.loop = { a, b: a + len };
+    const ctx = app.engine.ctx, beat = 60 / (app.p.bpm * app.engine.slow);
+    const t0 = ctx.currentTime + 0.1;
+    if (o.countIn) {
+      for (let i = 0; i < 4; i++) app.engine.click(t0 + i * beat, i === 0);
+      tp.play(a, t0 + 4 * beat);
+    } else tp.play(a, t0);
+  }
+  roll.dirty = true;
+  renderRec(); renderPlay();
+  const what = app.track.kind === 'drums' ? 'Davul (Numpad 1–6)' : app.track.name;
+  toast(`${o.countIn ? '4 vuruş sayım, sonra ' : ''}${len / 16} ölçülük döngü · ${what} kaydediliyor. Kanal değiştir, üstüne ekle.`);
+}
+function stopRecord() {
+  app.rec.on = false;
+  renderRec();
+  roll.dirty = true;
+  toast('Kayıt durdu. Döngü çalmaya devam ediyor; durdurmak için Boşluk.');
+}
+function openRecMenu(x, y) {
+  const o = settings.rec, pop = $('#popover');
+  const save = () => { saveUi(); openRecMenu(x, y); };
+  pop.removeAttribute('role');
+  pop.replaceChildren(h('div', { class: 'recmenu' },
+    h('div', { class: 'frow' }, h('span', {}, 'Döngü'),
+      segOf([['1', '1'], ['2', '2'], ['4', '4'], ['8', '8'], ['0', 'Şarkı']], String(o.bars), (v) => { o.bars = +v; save(); }, 'Döngü uzunluğu (ölçü)')),
+    h('div', { class: 'frow' }, h('span', {}, 'Başlangıç'),
+      h('select', { 'aria-label': 'Döngünün başladığı ölçü', onchange: (e) => { o.start = +e.target.value; saveUi(); } },
+        Array.from({ length: app.p.bars }, (_, i) => h('option', { value: i, selected: i === (o.start || 0) }, `${i + 1}. ölçü`)))),
+    h('div', { class: 'frow' }, h('span', {}, 'Hizalama'),
+      segOf([['1', '1/16'], ['2', '1/8'], ['4', '1/4']], String(o.q), (v) => { o.q = +v; save(); }, 'Notaları hizala')),
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: o.countIn, onchange: (e) => { o.countIn = e.target.checked; saveUi(); } }), 'Başlamadan 4 vuruş say'),
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: o.metro, onchange: (e) => { o.metro = e.target.checked; saveUi(); } }), 'Kayıtta metronom'),
+    h('p', { class: 'note' }, 'Kayıttayken 1–7 ile ya da Kanallar listesinden kanal değiştir: her kanal kendi parçasını üstüne ekler. Ctrl+Z son turu geri alır.')));
+  pop.hidden = false;
+  pop.style.left = Math.min(x, innerWidth - pop.offsetWidth - 8) + 'px';
+  pop.style.top = y + 6 + 'px';
+}
+$('#rec').onclick = toggleRecord;
+$('#recopt').onclick = (e) => { const r = e.currentTarget.getBoundingClientRect(); openRecMenu(r.left - 60, r.bottom); };
 $('#bpm').onchange = (e) => {
   app.p.bpm = Math.max(50, Math.min(200, Math.round(+e.target.value || 100)));
   e.target.value = app.p.bpm;
@@ -302,7 +369,9 @@ function trackSub(t) {
 function selectTrack(id) {
   if (app.ui.active === id) return;
   app.ui.active = id;
-  app.ui.sel = null;
+  app.ui.selSet.clear();
+  if (app.track.kind === 'synth') roll.centerOn(app.track);
+  if (app.rec.on) toast(`Şimdi ${app.track.name} kaydediliyor`);
   renderTracks(); renderSound(); buildPiano(); renderTools(); scene?.render(); renderSceneControls();
   roll.dirty = true;
 }
@@ -574,7 +643,7 @@ function openChordPicker(bar, x, y) {
 app.openChordPicker = openChordPicker;
 function closePop() { $('#popover').hidden = true; }
 document.addEventListener('pointerdown', (e) => {
-  if (!$('#popover').hidden && !e.target.closest('#popover, #filebtn') && e.target.id !== 'roll') closePop();
+  if (!$('#popover').hidden && !e.target.closest('#popover, #filebtn, #recopt') && e.target.id !== 'roll') closePop();
 });
 
 let chordVoices = [];
@@ -973,7 +1042,7 @@ async function openProject() {
     app.beginEdit();
     app.transport?.stop();
     app.p = normalize(JSON.parse(text));
-    app.ui.sel = null;
+    app.ui.selSet.clear();
     autosave(app.p);
     applyAll();
     toast('Proje açıldı');
@@ -984,7 +1053,7 @@ function newProj() {
   app.beginEdit();
   const fresh = newProject(false);
   Object.assign(app.p, { chords: fresh.chords, tracks: fresh.tracks, bars: fresh.bars });
-  app.ui.sel = null;
+  app.ui.selSet.clear();
   autosave(app.p);
   applyAll();
   toast('Boş proje. Fikirler panelinden bir kalıp seç ya da çizmeye başla. (Ctrl+Z geri alır)');
@@ -996,18 +1065,39 @@ const pressed = new Map();
 function undoRedo(fwd) {
   const ok = fwd ? app.hist.fwd(app.p) : app.hist.back(app.p);
   if (!ok) return;
-  app.ui.sel = null;
+  app.ui.selSet.clear();
   app.engine?.applyTracks(app.p.tracks);
   app.transport?.invalidate();
   autosave(app.p);
   roll.dirty = true;
   renderTracks(); renderSound(); renderPanels(); $('#bars').value = String(app.p.bars);
 }
+function selectAll() {
+  const tr = app.track;
+  if (tr.kind !== 'synth') return;
+  app.ui.selSet.clear();
+  tr.notes.forEach((n) => app.ui.selSet.add(n));
+  roll.dirty = true;
+}
+// Ctrl+D: copy the selected notes right after themselves.
+function duplicateSel() {
+  const tr = app.track, sel = [...app.ui.selSet].filter((n) => tr.notes?.includes(n));
+  if (!sel.length) return;
+  const a = Math.min(...sel.map((n) => n.s)), b = Math.max(...sel.map((n) => n.s + n.l));
+  const span = Math.ceil((b - a) / 4) * 4, total = app.p.bars * 16;
+  const copies = sel.map((n) => ({ ...n, s: n.s + span })).filter((n) => n.s < total).map((n) => ({ ...n, l: Math.min(n.l, total - n.s) }));
+  if (!copies.length) { toast('Şarkının sonuna gelindi'); return; }
+  app.beginEdit();
+  tr.notes.push(...copies);
+  app.ui.selSet.clear();
+  copies.forEach((n) => app.ui.selSet.add(n));
+  app.changed();
+}
 function runAction(a) {
   if (a === 'octUp') setOct(1);
   else if (a === 'octDown') setOct(-1);
   else if (a === 'play') togglePlay();
-  else if (a === 'capture') toggleCapture();
+  else if (a === 'capture') toggleRecord();
   else if (a === 'undo') undoRedo(false);
   else if (a.startsWith('track')) { const t = app.p.tracks[+a.slice(5) - 1]; if (t) selectTrack(t.id); }
 }
@@ -1018,17 +1108,17 @@ function onKeyDown(e) {
     return;
   }
   if (e.ctrlKey || e.metaKey) {
-    const map = { KeyZ: () => undoRedo(e.shiftKey), KeyY: () => undoRedo(true), KeyS: saveProject, KeyO: openProject, KeyE: exportWav, KeyR: toggleCapture };
+    const map = { KeyZ: () => undoRedo(e.shiftKey), KeyY: () => undoRedo(true), KeyS: saveProject, KeyO: openProject, KeyE: exportWav, KeyR: toggleRecord, KeyA: selectAll, KeyD: duplicateSel };
     if (map[e.code]) { e.preventDefault(); if (!e.repeat) map[e.code](); }
     else if (['KeyP', 'KeyF', 'KeyG', 'KeyU'].includes(e.code)) e.preventDefault();
     return;
   }
   if (e.code === 'F5' || e.code === 'F3' || e.code === 'F7') { e.preventDefault(); return; }
   if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) togglePlay(); return; }
-  if (e.key === 'Escape') { closePop(); app.ui.sel = null; roll.dirty = true; return; }
-  if ((e.code === 'Delete' || e.code === 'Backspace') && app.ui.sel) {
-    const tr = app.track, i = tr.notes?.indexOf(app.ui.sel) ?? -1;
-    if (i >= 0) { app.beginEdit(); tr.notes.splice(i, 1); app.ui.sel = null; app.changed(); }
+  if (e.key === 'Escape') { closePop(); app.ui.selSet.clear(); roll.dirty = true; return; }
+  if ((e.code === 'Delete' || e.code === 'Backspace') && app.ui.selSet.size) {
+    const tr = app.track, sel = app.ui.selSet;
+    if (tr.notes?.some((n) => sel.has(n))) { app.beginEdit(); tr.notes = tr.notes.filter((n) => !sel.has(n)); sel.clear(); app.changed(); }
     return;
   }
   const b = settings.keys[e.code];

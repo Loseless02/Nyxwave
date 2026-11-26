@@ -32,7 +32,7 @@ export const RESERVED = new Map([
 ]);
 
 export const ACTIONS = {
-  octUp: 'Oktav yukarı', octDown: 'Oktav aşağı', play: 'Çal / durdur', capture: 'Yakala aç/kapa',
+  octUp: 'Oktav yukarı', octDown: 'Oktav aşağı', play: 'Çal / durdur', capture: 'Döngü kaydı aç/kapa',
   undo: 'Geri al', track1: 'Kanal 1', track2: 'Kanal 2', track3: 'Kanal 3', track4: 'Kanal 4', track5: 'Kanal 5', track6: 'Kanal 6', track7: 'Kanal 7',
 };
 
@@ -68,7 +68,7 @@ export function bindingLabel(b) {
   if (b.t === 'note') return noteOffsetLabel(b.o);
   if (b.t === 'drum') return DRUM_ROWS.find((r) => r.id === b.r)?.name ?? '';
   if (b.t === 'smp') return sampleName(b.id);
-  if (b.t === 'act') return { octUp: 'Okt ↑', octDown: 'Okt ↓', play: 'Çal', capture: 'Yakala', undo: 'Geri' }[b.a] ?? (b.a.startsWith('track') ? 'Kanal ' + b.a.slice(5) : '');
+  if (b.t === 'act') return { octUp: 'Okt ↑', octDown: 'Okt ↓', play: 'Çal', capture: 'Kayıt', undo: 'Geri' }[b.a] ?? (b.a.startsWith('track') ? 'Kanal ' + b.a.slice(5) : '');
   return '';
 }
 
@@ -80,10 +80,13 @@ export const DEFAULT_LAYOUT = {
 };
 
 export function loadSettings() {
-  const base = { keys: defaultBindings(), grid: false, flow: true, follow: true, trail: 'mid', layout: structuredClone(DEFAULT_LAYOUT) };
+  const base = {
+    keys: defaultBindings(), grid: false, flow: true, follow: true, trail: 'mid', layout: structuredClone(DEFAULT_LAYOUT),
+    rec: { bars: 2, start: 0, q: 1, countIn: true, metro: true },
+  };
   try {
     const s = JSON.parse(localStorage.getItem(KEY) || 'null');
-    if (s) return { ...base, ...s, layout: { ...base.layout, ...(s.layout || {}) }, keys: s.keys || base.keys };
+    if (s) return { ...base, ...s, layout: { ...base.layout, ...(s.layout || {}) }, keys: s.keys || base.keys, rec: { ...base.rec, ...(s.rec || {}) } };
   } catch { /* blocked storage */ }
   return base;
 }

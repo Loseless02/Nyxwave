@@ -106,8 +106,13 @@ input[type="number"] { width: 58px; }
 .chip:hover { color: var(--text); border-color: rgba(255, 255, 255, 0.22); }
 .chip[aria-pressed="true"] { color: var(--text); background: rgba(255, 79, 176, 0.12); border-color: rgba(255, 79, 176, 0.45); }
 .chip .dot { width: 8px; height: 8px; border-radius: 50%; background: #6b2832; }
-#capture[aria-pressed="true"] { background: rgba(255, 77, 94, 0.16); border-color: var(--rec); }
-#capture[aria-pressed="true"] .dot { background: var(--rec); box-shadow: 0 0 8px var(--rec); animation: pulse 1s infinite; }
+.recgrp { display: flex; align-items: center; gap: 2px; }
+#rec .dot { background: #a3303f; }
+#rec[aria-pressed="true"] { background: rgba(255, 77, 94, 0.18); border-color: var(--rec); color: #fff; }
+#rec[aria-pressed="true"] .dot { background: var(--rec); box-shadow: 0 0 8px var(--rec); animation: pulse 1s infinite; }
+.recmenu { display: flex; flex-direction: column; gap: 10px; padding: 8px 10px; width: 300px; }
+.recmenu .frow { margin: 0; }
+.recmenu .note { margin: 0; }
 @keyframes pulse { 50% { opacity: 0.35; } }
 
 /* ---------- work area: docks + stage ---------- */

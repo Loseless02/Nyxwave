@@ -282,6 +282,17 @@ export class Engine {
     if (kind === 'kick' && this.pumpAmt > 0) this.duck(t);
   }
 
+  // Metronome tick (straight to the mix, no channel effects).
+  click(t, accent) {
+    const c = this.ctx, o = c.createOscillator(), g = c.createGain();
+    o.frequency.value = accent ? 1760 : 1175;
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(accent ? 0.32 : 0.2, t + 0.002);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+    o.connect(g).connect(this.mix);
+    o.start(t); o.stop(t + 0.07);
+  }
+
   // Sidechain "pump": a short envelope buffer added onto pump.gain. Buffer sources
   // are far cheaper than piling up AudioParam automation events on every kick.
   duck(t) {
