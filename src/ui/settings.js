@@ -1,6 +1,9 @@
 import { MAIN_ROWS, ARROWS, NUMPAD, RESERVED, ACTIONS, defaultBindings, bindingLabel, noteOffsetLabel, DEFAULT_LAYOUT } from './keymap.js';
 import { DRUM_ROWS } from '../audio/drums.js';
 import { library } from '../audio/samples.js';
+import { TYPES, TOKENS, IMG_LOCAL, discordDefaults, values, card, validId, clockText, discordStatus } from '../discord.js';
+
+const CLOCK_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/></svg>';
 
 function h(tag, props = {}, ...kids) {
   const el = document.createElement(tag);
@@ -17,9 +20,10 @@ function h(tag, props = {}, ...kids) {
 
 // Settings dialog: key bindings on an interactive Turkish keyboard, plus view options.
 export class Settings {
-  constructor(app, { onChange, layout, layoutMap }) {
+  constructor(app, { onChange, onDiscord, layout, layoutMap }) {
     this.app = app;
     this.onChange = onChange;
+    this.onDiscord = onDiscord;
     this.layout = layout;
     this.layoutMap = layoutMap;
     this.sel = null;
@@ -39,6 +43,8 @@ export class Settings {
   }
 
   close() {
+    clearInterval(this.tick);
+    this.tick = 0;
     this.el?.remove();
     this.el = null;
     this.app.refreshKeys?.();
@@ -64,10 +70,14 @@ export class Settings {
       h('div', { class: 'dlg-h' },
         h('div', { class: 'seg', role: 'tablist' },
           h('button', { role: 'tab', 'aria-checked': String(this.tab === 'keys'), onclick: () => this.show('keys') }, 'Klavye'),
-          h('button', { role: 'tab', 'aria-checked': String(this.tab === 'view'), onclick: () => this.show('view') }, 'Görünüm')),
+          h('button', { role: 'tab', 'aria-checked': String(this.tab === 'view'), onclick: () => this.show('view') }, 'Görünüm'),
+          h('button', { role: 'tab', 'aria-checked': String(this.tab === 'discord'), onclick: () => this.show('discord') }, 'Discord')),
         h('button', { class: 'ib x', 'aria-label': 'Kapat', onclick: () => this.close() }, '✕')),
-      this.tab === 'keys' ? this.keysTab() : this.viewTab());
+      this.tab === 'keys' ? this.keysTab() : this.tab === 'view' ? this.viewTab() : this.discordTab());
     this.el.replaceChildren(box);
+    clearInterval(this.tick);
+    this.tick = this.tab === 'discord' ? setInterval(() => this.paintPreview(), 1000) : 0;
+    if (this.tab === 'discord') this.paintPreview();
   }
 
   keyBtn(code, label, w = 1, extraStyle = '') {
@@ -157,9 +167,87 @@ export class Settings {
       h('div', { class: 'row' }, h('span', {}, 'Çizgilerin arkasında kalan iz'), choice('trail', [['short', 'Kısa'], ['mid', 'Orta'], ['long', 'Uzun']])),
       tog('grid', 'Izgara (çizgiler görünümünde)', 'Ambiyans kapalıyken çizgilerin arkasına nota satırları çizer.'),
       tog('follow', 'Takip', 'Çalarken ekran kendiliğinden kayar.'),
+      tog('clock', 'Oturum süresi', 'Klavyenin üstündeki çubukta, Nyxwave açıldığından beri geçen süre.'),
       h('div', { class: 'row' }, h('span', {}, 'Panellerin yeri ve boyutu'),
         h('button', { class: 'btn', onclick: () => this.layout.reset(DEFAULT_LAYOUT) }, 'Yerleşimi sıfırla')),
       h('p', { class: 'muted' }, 'Panelleri başlığından tutup sürükleyerek sağa ya da sola taşıyabilir, sağ alt köşesinden boyutlandırabilir, ⧉ ile ayrı pencerede açabilirsin.'));
+  }
+
+  // Discord card: what it says and how it looks, with a live preview next to the form.
+  discordTab() {
+    const cfg = this.app.settings.discord;
+    const save = () => { this.onDiscord?.(); this.paintPreview(); };
+    const set = (k, v, rerender = false) => { cfg[k] = v; save(); if (rerender) this.render(); };
+    const tog = (k, label, hint) => h('label', { class: 'check row' },
+      h('input', { type: 'checkbox', checked: !!cfg[k], onchange: (e) => set(k, e.target.checked, k === 'on') }),
+      h('span', {}, label, hint ? h('small', {}, hint) : null));
+    const choice = (k, label, opts) => h('div', { class: 'row' }, h('span', {}, label), h('div', { class: 'seg', role: 'radiogroup', 'aria-label': label }, opts.map(([v, l]) =>
+      h('button', { role: 'radio', 'aria-checked': String(cfg[k] === v), onclick: () => set(k, v, true) }, l))));
+    const field = (k, label, hint, attrs = {}) => h('label', { class: 'dc-field' }, h('span', {}, label),
+      h('input', { type: 'text', value: cfg[k] ?? '', spellcheck: 'false', autocomplete: 'off', 'data-k': k, ...attrs,
+        oninput: (e) => set(k, e.target.value), onfocus: (e) => { this.lastField = e.target; } }),
+      hint ? h('small', {}, hint) : null);
+    // Chips drop a {token} into the line you were typing in (the first line if none yet).
+    const chips = h('div', { class: 'dc-chips', role: 'group', 'aria-label': 'Satıra bilgi ekle' }, TOKENS.map(([k, name]) =>
+      h('button', {
+        class: 'dc-chip', title: `Satıra {${k}} ekler`, onpointerdown: (e) => e.preventDefault(),
+        onclick: () => {
+          const typed = this.lastField?.isConnected ? this.lastField : null;
+          const inp = typed || this.el.querySelector('[data-k="details"]');
+          const [a, b] = typed ? [inp.selectionStart, inp.selectionEnd] : [inp.value.length, inp.value.length];
+          inp.setRangeText(`{${k}}`, a, b, 'end');
+          set(inp.dataset.k, inp.value);
+          inp.focus();
+        },
+      }, name)));
+    const form = h('div', { class: 'dc-form' },
+      h('div', { class: 'dc-on' }, tog('on', "Discord'da Nyxwave kartını göster", 'Profilinde ve sunucularda "Oynuyor Nyxwave" kartı çıkar; Nyxwave kapanınca kaybolur.'), h('span', { class: 'dc-status', 'aria-live': 'polite' })),
+      field('id', 'Uygulama kimliği (Application ID)', 'Nyxwave’in kendi Discord uygulaması hazır gelir. Başka bir ad göstermek istersen discord.com/developers/applications’ta kendi uygulamanı açıp kimliğini buraya yaz; kartın başlığı o uygulamanın adı olur.', { inputmode: 'numeric', placeholder: '1234567890123456789' }),
+      choice('type', 'Kartın başlığı', TYPES),
+      h('div', { class: 'dc-group' }, h('b', {}, 'Yazılar'),
+        field('details', '1. satır'), field('state', '2. satır'),
+        h('div', { class: 'dc-chiprow' }, h('small', {}, 'Tıkla, imlecin olduğu satıra eklensin:'), chips),
+        tog('time', 'Geçen süre', 'Nyxwave açıldığından beri; aşağıdaki sayaçla aynı.')),
+      h('div', { class: 'dc-group' }, h('b', {}, 'Resim'),
+        choice('image', 'Büyük resim', [['logo', 'Nyxwave logosu'], ['app', 'Uygulamanın simgesi'], ['url', 'Bağlantıdan'], ['none', 'Yok']]),
+        cfg.image === 'url' ? field('imageUrl', 'Resim bağlantısı', 'https:// ile başlayan bir PNG / JPG / GIF adresi.', { placeholder: 'https://…' }) : null,
+        cfg.image === 'app' ? h('small', { class: 'dc-note' }, 'Discord’daki uygulamana yüklediğin App Icon görünür.') : null,
+        cfg.image !== 'none' ? field('imageText', 'Resmin üstüne gelince') : null,
+        tog('badge', 'Durum rozeti', 'Resmin köşesinde: yeşil çalıyor, mor düzenliyor, kırmızı kayıtta.')),
+      h('div', { class: 'dc-group' }, h('b', {}, 'Düğmeler'),
+        tog('github', '“Nyxwave’i indir” düğmesi', 'GitHub sayfasını açar.'),
+        h('div', { class: 'dc-pair' }, field('btnLabel', 'Kendi düğmen', null, { placeholder: 'Yazısı', maxlength: 32 }), field('btnUrl', 'Bağlantı', null, { placeholder: 'https://…' })),
+        h('small', { class: 'dc-note' }, 'Discord, düğmeleri sana değil kartına bakan başkalarına gösterir.')),
+      h('div', { class: 'dlg-f' }, h('button', { class: 'btn', onclick: () => { this.app.settings.discord = { ...discordDefaults(), on: cfg.on, id: cfg.id }; save(); this.render(); } }, 'Varsayılan görünüme dön')));
+    this.pv = h('div', { class: 'dc-card', 'aria-label': 'Kartın önizlemesi' });
+    return h('div', { class: 'dc-tab' }, form, h('div', { class: 'dc-side' }, h('small', { class: 'dc-cap' }, 'Önizleme'), this.pv,
+      h('small', { class: 'dc-note' }, 'Discord’da da böyle görünür. Kart, ne yaptığına göre birkaç saniyede bir güncellenir.')));
+  }
+
+  paintPreview() {
+    if (!this.pv?.isConnected) return;
+    const cfg = this.app.settings.discord;
+    const c = card(cfg, values(this.app), true);
+    const art = c.image || cfg.image === 'app' ? h('div', { class: 'dc-art', title: c.imageText || null },
+      h('img', { src: c.image || IMG_LOCAL + 'logo.png', alt: '' }),
+      c.badge ? h('img', { class: 'dc-badge', src: c.badge.image, alt: '', title: c.badge.text }) : null) : null;
+    const time = c.start ? h('div', { class: 'dc-time' }, clockText(Date.now() - c.start)) : null;
+    if (time) time.insertAdjacentHTML('afterbegin', CLOCK_SVG);
+    this.pv.replaceChildren(
+      h('div', { class: 'dc-head' }, TYPES.find(([v]) => v === c.type)?.[1] ?? 'Oynuyor'),
+      h('div', { class: 'dc-body' }, art,
+        h('div', { class: 'dc-text' }, h('b', {}, 'Nyxwave'), c.details.length >= 2 ? h('div', {}, c.details) : null, c.state.length >= 2 ? h('div', {}, c.state) : null, time)),
+      c.buttons.length ? h('div', { class: 'dc-btns' }, c.buttons.map((b) => h('span', {}, b.label))) : null);
+    this.pv.classList.toggle('off', !cfg.on);
+    const st = this.el.querySelector('.dc-status');
+    if (!cfg.on) { st.textContent = 'Kapalı'; st.dataset.s = 'off'; return; }
+    if (!validId(cfg.id)) { st.textContent = 'Uygulama kimliğini gir'; st.dataset.s = 'warn'; return; }
+    discordStatus().then((s) => {
+      if (!st.isConnected) return;
+      const [k, msg] = s.startsWith('error:') ? ['error', s.slice(6)] : [s, ''];
+      st.dataset.s = { ok: 'ok', error: 'error', waiting: 'warn' }[k] || 'off';
+      st.textContent = { ok: 'Bağlı · kart görünüyor', waiting: 'Discord açık değil · açılınca bağlanır', error: `Discord: ${msg}`, preview: 'Tarayıcı önizlemesi', off: 'Bağlanıyor…' }[k] || s;
+    });
   }
 
   changed() {

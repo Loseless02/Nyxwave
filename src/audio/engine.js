@@ -133,13 +133,16 @@ export class Engine {
     this.applyTracks(tracks);
   }
 
-  applyTracks(tracks) {
+  // at: optional context time for the mute/solo switch (a channel cued to come in or drop out
+  // on the next chord switches right on the beat, with a quick fade)
+  applyTracks(tracks, at = null) {
     const anySolo = tracks.some((t) => t.solo);
     const now = this.ctx.currentTime;
+    const [ta, tau] = at != null ? [Math.max(now, at - 0.003), 0.004] : [now, 0.015];
     for (const t of tracks) {
       const ch = this.channel(t);
       const audible = !t.mute && (!anySolo || t.solo);
-      ch.gain.gain.setTargetAtTime(audible ? t.vol * t.vol * 1.3 : 0, now, 0.015);
+      ch.gain.gain.setTargetAtTime(audible ? t.vol * t.vol * 1.3 : 0, ta, tau);
       ch.input.frequency.setTargetAtTime(toneHz(t.tone), now, 0.02);
       ch.input.Q.setTargetAtTime(0.5 + (t.res || 0) * 14, now, 0.02);
       const ck = `${(t.drive || 0).toFixed(2)}|${(t.lofi || 0).toFixed(2)}`;

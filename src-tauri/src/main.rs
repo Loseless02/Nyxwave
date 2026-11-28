@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod discord;
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -108,15 +110,37 @@ async fn open_project(app: AppHandle) -> Result<Option<(String, String)>, String
     Ok(Some((path.display().to_string(), text)))
 }
 
+/// Show (activity = JSON built by the front end) or clear the Discord card.
+#[tauri::command]
+fn discord_set(state: tauri::State<'_, discord::Discord>, client: String, activity: Option<String>) -> Result<(), String> {
+    match activity {
+        Some(activity) => {
+            let id_ok = (15..=22).contains(&client.len()) && client.bytes().all(|b| b.is_ascii_digit());
+            if !id_ok || !activity.starts_with('{') {
+                return Err("invalid activity".into());
+            }
+            state.send(discord::Msg::Set { client, activity });
+        }
+        None => state.send(discord::Msg::Clear),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn discord_status(state: tauri::State<'_, discord::Discord>) -> String {
+    state.status()
+}
+
 fn main() {
     tauri::Builder::default()
+        .manage(discord::Discord::start())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_focus();
             }
         }))
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![save_file, open_project])
+        .invoke_handler(tauri::generate_handler![save_file, open_project, discord_set, discord_status])
         .setup(|app| {
             let handle = app.handle().clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))

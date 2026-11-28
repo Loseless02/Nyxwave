@@ -15,6 +15,7 @@ import { Settings } from './ui/settings.js';
 import { sceneView, ROOM_PRESET } from './ui/scene.js';
 import { loadSettings, saveSettings } from './ui/keymap.js';
 import { library, loadLibrary, importFiles, removeSample, sampleName, getBytes, addSample, ACCEPT } from './audio/samples.js';
+import { STARTED, clockText, syncDiscord } from './discord.js';
 
 const $ = (s) => document.querySelector(s);
 function h(tag, props = {}, ...kids) {
@@ -34,6 +35,7 @@ const TAURI = window.__TAURI__;
 const ICON = {
   play: '<svg viewBox="0 0 16 16"><path d="M4.5 2.5v11l9-5.5z"/></svg>',
   stop: '<svg viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg>',
+  cue: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8h10M8.5 3.8 12.7 8l-4.2 4.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 
 // ---------------------------------------------------------------- app state
@@ -41,7 +43,8 @@ const settings = loadSettings();
 const app = {
   p: load(),
   settings,
-  ui: { active: 'lead', mode: 'scale', octave: 4, drawLen: 2, selSet: new Set(), cursor: 0, style: 'drive', withSong: true, drumRow: 'kick', fxOpen: false, beat: null },
+  // cue: channel ids waiting to come in / drop out at the next chord (the → button)
+  ui: { active: 'lead', mode: 'scale', octave: 4, drawLen: 2, selSet: new Set(), cursor: 0, style: 'drive', withSong: true, drumRow: 'kick', fxOpen: false, beat: null, cue: new Set() },
   rec: { on: false, a: 0, b: 32 },
   hist: new History(), // undo for the mode you're in (Melodi / Şarkı)
   histOther: new History(), // and for the other one
@@ -70,6 +73,7 @@ app.ensureAudio = () => {
       },
       onStep: (step, t) => {
         if (app.rec.on && settings.rec.metro && step % 4 === 0) app.engine.click(t, step % 16 === 0);
+        if (step % 16 === 0 && app.ui.cue.size) fireCues(t);
       },
       onStop: () => { app.voice.stopPlayback(); if (app.rec.on) { app.rec.on = false; renderRec(); } renderPlay(); roll.dirty = true; },
       loop: () => (app.p.loop?.on ? app.p.loop : null), // play loop set on the ruler
@@ -160,8 +164,19 @@ const settingsDlg = new Settings(app, {
   layout,
   layoutMap: () => layoutMap,
   onChange: () => { saveUi(); applyView(); buildPiano(); },
+  onDiscord: () => { saveUi(); syncDiscord(app); },
 });
 app.refreshKeys = () => buildPiano();
+
+// Session clock (small, in the bar under the notes) and the Discord card, which also shows
+// what you're doing; both tick from here.
+const showClock = () => {
+  const c = $('#clock');
+  c.hidden = !settings.clock;
+  if (settings.clock) c.lastElementChild.textContent = clockText(Date.now() - STARTED);
+};
+showClock();
+setInterval(() => { showClock(); syncDiscord(app); }, 1000);
 
 // ---------------------------------------------------------------- helpers
 let toastTimer = 0;
@@ -479,6 +494,14 @@ function renderTracks() {
       roll.dirty = true;
     };
     const menu = (e) => { e.preventDefault(); e.stopPropagation(); openTrackMenu(t, e.clientX, e.clientY); };
+    const cued = app.ui.cue.has(t.id);
+    const cue = h('button', {
+      class: 'q' + (cued ? (muted ? ' in' : ' out') : ''), 'aria-pressed': String(cued),
+      title: cued ? (muted ? 'Sonraki akorda başlayacak · iptal için tıkla' : 'Sonraki akorda duracak · iptal için tıkla') : muted ? 'Sonraki akorda başlat' : 'Sonraki akorda durdur',
+      'aria-label': `${t.name}: sonraki akorda ${muted ? 'başlat' : 'durdur'}`,
+      onclick: (e) => { e.stopPropagation(); if (cued) app.ui.cue.delete(t.id); else app.ui.cue.add(t.id); renderTracks(); },
+    });
+    cue.innerHTML = ICON.cue;
     return h('div', {
       class: 'trk' + (muted ? ' muted' : ''), role: 'option', tabindex: 0, 'aria-selected': String(t.id === app.ui.active),
       style: `--c:${t.color}`, onclick: () => selectTrack(t.id),
@@ -490,8 +513,27 @@ function renderTracks() {
     h('div', { class: 'ms' },
       t.kind === 'synth' ? h('button', { class: 'more', title: 'Çoğalt, altına yeni kanal ekle, sil', 'aria-label': `${t.name} kanal menüsü`, 'aria-haspopup': 'menu', onclick: menu }, '⋯') : null,
       h('button', { class: 'm', 'aria-pressed': String(t.mute), title: 'Sustur', 'aria-label': `${t.name} sustur`, onclick: flip('mute') }, 'M'),
-      h('button', { class: 's', 'aria-pressed': String(t.solo), title: 'Sadece bunu çal', 'aria-label': `${t.name} solo`, onclick: flip('solo') }, 'S')));
+      h('button', { class: 's', 'aria-pressed': String(t.solo), title: 'Sadece bunu çal', 'aria-label': `${t.name} solo`, onclick: flip('solo') }, 'S'),
+      cue));
   })));
+}
+
+// The → button: at the start of the next chord (bar) every cued channel comes in or drops out,
+// right on the beat, then the button goes dark again. Works alongside S: bringing a channel in
+// while others are soloed adds it to the soloed group.
+function fireCues(at) {
+  for (const id of app.ui.cue) {
+    const t = app.p.tracks.find((x) => x.id === id);
+    if (!t) continue;
+    const others = app.p.tracks.some((x) => x !== t && x.solo);
+    const on = !t.mute && (t.solo || !others);
+    if (on) { if (t.solo && others) t.solo = false; else t.mute = true; }
+    else { t.mute = false; if (others) t.solo = true; }
+  }
+  app.ui.cue.clear();
+  app.engine.applyTracks(app.p.tracks, at);
+  autosave(app.p);
+  setTimeout(() => { renderTracks(); scene?.render(); roll.dirty = true; }, Math.max(0, (at - app.engine.ctx.currentTime) * 1000));
 }
 
 // Channel menu: duplicate a part ("Melodi 2" under "Melodi"), add an empty one with the same
@@ -1396,6 +1438,7 @@ function setProjectFile(path) {
   try { if (projectFile) localStorage.setItem(FILE_KEY, projectFile); else localStorage.removeItem(FILE_KEY); } catch { /* */ }
 }
 const baseName = (path) => path.split(/[\\/]/).pop();
+app.projectName = () => (projectFile ? baseName(projectFile).replace(/\.nyx$/i, '') : null);
 
 async function saveProject(as = false) {
   toast('Proje hazırlanıyor…');

@@ -2,6 +2,7 @@
 import { NOTE_SHARP } from '../music/theory.js';
 import { DRUM_ROWS } from '../audio/drums.js';
 import { sampleName } from '../audio/samples.js';
+import { discordDefaults } from '../discord.js';
 
 const KEY = 'nyxwave.settings.v1';
 
@@ -83,6 +84,8 @@ export const DEFAULT_LAYOUT = {
 export function loadSettings() {
   const base = {
     keys: defaultBindings(), grid: false, view: 'auto', ambient: 'full', follow: true, trail: 'mid', layout: structuredClone(DEFAULT_LAYOUT),
+    clock: true, // small session clock in the bar under the notes
+    discord: discordDefaults(),
     rec: { bars: 2, start: 0, q: 1, countIn: true, metro: true },
     // drum pads, numpad layout: index 1..9 (1 = bottom left like a numpad)
     pads: [null, { t: 'drum', r: 'kick' }, { t: 'drum', r: 'snare' }, { t: 'drum', r: 'clap' }, { t: 'drum', r: 'hat' },
@@ -90,7 +93,7 @@ export function loadSettings() {
   };
   try {
     const s = JSON.parse(localStorage.getItem(KEY) || 'null');
-    if (s) return { ...base, ...s, layout: { ...base.layout, ...(s.layout || {}) }, keys: s.keys || base.keys, rec: { ...base.rec, ...(s.rec || {}) } };
+    if (s) return { ...base, ...s, layout: { ...base.layout, ...(s.layout || {}) }, keys: s.keys || base.keys, rec: { ...base.rec, ...(s.rec || {}) }, discord: { ...base.discord, ...(s.discord || {}), id: s.discord?.id || base.discord.id } };
   } catch { /* blocked storage */ }
   return base;
 }
