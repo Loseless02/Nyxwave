@@ -302,18 +302,28 @@ function otherSnap() {
     tracks: app.p.tracks.map((t) => (t.kind === 'synth' ? { ...t, notes: o.notes[t.id] || [] } : t)),
   });
 }
-// Melodi → Şarkı: the loop (notes, chords and, if any, its beat) goes after the song's last
-// note or beat. withNotes false: only the beat.
-function sendToSong(withNotes = true) {
+// Melodi → Şarkı. The → arrow (withNotes) replaces the whole song with the loop: notes,
+// chords and its beat, after asking if the song already has something in it. The Davul panel's
+// "Şarkıya aktar" (withNotes false) only adds the beat after the song's last note or beat.
+function sendToSong(withNotes = true, ok = false) {
   const p = app.p, song = p.other, len = p.bars * 16;
   if (p.mode !== 'loop' || !song) return;
   const dr = p.tracks.find((t) => t.kind === 'drums');
   const hasBeat = Object.values(dr.pattern).some((r) => r.some(Boolean));
   const parts = withNotes ? p.tracks.filter((t) => t.kind === 'synth').map((t) => [t, t.notes.filter((n) => n.s < len)]).filter(([, ns]) => ns.length) : [];
   if (!parts.length && !hasBeat) { toast(withNotes ? 'Döngü boş: önce nota ya da beat yap' : 'Beat boş: önce Davul ızgarasına vuruş koy'); return; }
-  const at = partEnd(song);
+  const songHas = Object.values(song.notes).some((ns) => ns?.length) || song.beats.length > 0;
+  if (withNotes && songHas && !ok) {
+    const r = $('#tosong').getBoundingClientRect();
+    confirmPop(r.left - 120, r.bottom, 'Şarkıdakiler silinsin mi?',
+      'Şarkı modunda notalar ya da beat\'ler var. Hepsi silinecek ve yerine bu melodi yazılacak. Şarkı modunda Ctrl+Z ile geri alabilirsin.',
+      'Sil ve üstüne yaz', () => sendToSong(true, true));
+    return;
+  }
+  const at = withNotes ? 0 : partEnd(song);
   if (at + len > MAX_BARS * 16) { toast(`Şarkı en çok ${MAX_BARS} ölçü olabilir, bu döngü sığmıyor`); return; }
   app.histOther.pushSnap(otherSnap());
+  if (withNotes) { song.notes = {}; song.beats = []; song.chords = []; song.loop = null; song.cursor = 0; }
   for (const [t, ns] of parts) {
     const into = (song.notes[t.id] ||= []);
     for (const n of ns) into.push({ ...n, s: at + n.s, l: Math.min(n.l, len - n.s) });
@@ -332,7 +342,24 @@ function sendToSong(withNotes = true) {
   autosave(p);
   const where = `${at / 16 + 1}–${bars}. ölçü`;
   const what = [parts.length && 'notalar', beat && beat.name].filter(Boolean).join(' ve ');
-  toast(`Şarkıya eklendi (${where}): ${what}. Şarkı moduna geçip sürükleyebilir, beat'i ucundan çekip uzatabilirsin.`);
+  toast(withNotes
+    ? `Şarkı bu melodiyle yazıldı (${where}): ${what}. Şarkı moduna geçip devam ettirebilir, beat'i ucundan çekip uzatabilirsin.`
+    : `Şarkıya eklendi (${where}): ${what}. Şarkı moduna geçip sürükleyebilir, ucundan çekip uzatabilirsin.`);
+}
+// Small confirm popover under a button: title, explanation, a red action and "Vazgeç".
+function confirmPop(x, y, title, text, okLabel, onOk) {
+  const pop = $('#popover');
+  pop.removeAttribute('role');
+  pop.replaceChildren(h('div', { class: 'confirm' },
+    h('b', {}, title),
+    h('p', {}, text),
+    h('div', { class: 'row' },
+      h('button', { class: 'btn danger', onclick: () => { closePop(); onOk(); } }, okLabel),
+      h('button', { class: 'btn', onclick: closePop }, 'Vazgeç'))));
+  pop.hidden = false;
+  pop.style.left = Math.max(8, Math.min(x, innerWidth - pop.offsetWidth - 8)) + 'px';
+  pop.style.top = y + 6 + 'px';
+  pop.querySelector('.btn').focus();
 }
 $('#tosong').onclick = () => sendToSong(true);
 
@@ -481,6 +508,15 @@ function selectTrack(id) {
 }
 app.selectTrack = selectTrack;
 
+// Does this channel have anything to play (notes, drum hits, a vocal take)?
+function trackFilled(t) {
+  if (t.kind === 'synth') return t.notes.length > 0;
+  if (t.kind === 'voice') return !!app.voice?.take;
+  const pats = app.p.mode === 'song' ? app.p.beats.map((b) => b.pat) : [t.pattern];
+  return pats.some((pat) => pat && Object.values(pat).some((row) => row?.some?.(Boolean)));
+}
+const FILLED_SVG = '<svg viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="2" width="6" height="2" rx="1"/><rect x="4" y="5" width="7" height="2" rx="1"/><rect x="2" y="8" width="5" height="2" rx="1"/></svg>';
+
 function renderTracks() {
   const anySolo = app.p.tracks.some((t) => t.solo);
   B.tracks.replaceChildren(h('div', { class: 'tracks', role: 'listbox', 'aria-label': 'Kanallar' }, app.p.tracks.map((t, i) => {
@@ -502,14 +538,17 @@ function renderTracks() {
       onclick: (e) => { e.stopPropagation(); if (cued) app.ui.cue.delete(t.id); else app.ui.cue.add(t.id); renderTracks(); },
     });
     cue.innerHTML = ICON.cue;
+    const filled = trackFilled(t);
+    const mark = filled ? h('span', { class: 'fill', title: 'Bu kanal dolu: çalacak bir şey var', role: 'img', 'aria-label': 'dolu' }) : null;
+    if (mark) mark.innerHTML = FILLED_SVG;
     return h('div', {
-      class: 'trk' + (muted ? ' muted' : ''), role: 'option', tabindex: 0, 'aria-selected': String(t.id === app.ui.active),
+      class: 'trk' + (muted ? ' muted' : '') + (filled ? ' filled' : ''), role: 'option', tabindex: 0, 'aria-selected': String(t.id === app.ui.active),
       style: `--c:${t.color}`, onclick: () => selectTrack(t.id),
       onkeydown: (e) => { if (e.key === 'Enter') selectTrack(t.id); },
       oncontextmenu: t.kind === 'synth' ? menu : null,
     },
     h('span', { class: 'bar' }),
-    h('div', { class: 'info' }, h('div', { class: 'nm' }, t.name, i < 7 ? h('span', { class: 'key' }, String(i + 1)) : null), h('div', { class: 'sub' }, trackSub(t))),
+    h('div', { class: 'info' }, h('div', { class: 'nm' }, t.name, mark, i < 7 ? h('span', { class: 'key' }, String(i + 1)) : null), h('div', { class: 'sub' }, trackSub(t))),
     h('div', { class: 'ms' },
       t.kind === 'synth' ? h('button', { class: 'more', title: 'Çoğalt, altına yeni kanal ekle, sil', 'aria-label': `${t.name} kanal menüsü`, 'aria-haspopup': 'menu', onclick: menu }, '⋯') : null,
       h('button', { class: 'm', 'aria-pressed': String(t.mute), title: 'Sustur', 'aria-label': `${t.name} sustur`, onclick: flip('mute') }, 'M'),
@@ -932,6 +971,7 @@ function renderDrums() {
         cell.className = `st${s % 4 === 0 ? ' q' : ''}${val ? ' v' + val : ''}`;
         cell.setAttribute('aria-pressed', String(!!val));
         if (tg.beat) roll.dirty = true; // the clip's dots
+        renderTracks(); // the channel's "filled" mark
       };
       cell.addEventListener('pointerdown', (e) => {
         e.preventDefault();
@@ -1500,20 +1540,31 @@ async function openProject() {
     toast(missing ? `${nm}, ama ${missing} ses okunamadı` : `${nm}: kaldığın yerden devam et · Ctrl+S aynı dosyaya kaydeder`);
   } catch (err) { console.error(err); toast('Bu dosya açılamadı'); }
 }
-// "Yeni": wipe everything (notes, chords, drums, vocal take, mix) after a confirm.
+// "Yeni" empties only the mode you're in: Melodi's loop (notes, chords, drum grid) or the
+// song (notes, chords, beats). The other mode, channels, sounds and the vocal take stay.
+function clearMode() {
+  const p = app.p, song = p.mode === 'song';
+  app.transport?.stop();
+  app.beginEdit();
+  for (const t of p.tracks) if (t.kind === 'synth') t.notes = [];
+  p.chords = p.chords.map(() => null);
+  p.loop = null;
+  if (song) p.beats = [];
+  else { const dr = p.tracks.find((t) => t.kind === 'drums'); if (dr) for (const row of Object.values(dr.pattern)) row.fill(0); }
+  app.ui.selSet.clear();
+  app.ui.beat = null;
+  app.ui.cursor = 0;
+  autosave(p);
+  applyAll();
+  roll.fitAll();
+  toast(song ? 'Şarkı boşaltıldı · Melodi modundaki döngün duruyor · Ctrl+Z geri alır'
+    : 'Melodi boşaltıldı · şarkın duruyor · Ctrl+Z geri alır');
+}
+// Dosya › Yeni proje: wipe both modes, the vocal take and the mix.
 function confirmNew(x, y) {
-  const pop = $('#popover');
-  pop.removeAttribute('role');
-  pop.replaceChildren(h('div', { class: 'confirm' },
-    h('b', {}, 'Her şey silinsin mi?'),
-    h('p', {}, 'Notalar, akorlar, davul, vokal kaydı ve ses ayarları sıfırlanır. Yüklediğin sesler kalır. Notaları Ctrl+Z ile geri alabilirsin (vokal kaydı hariç).'),
-    h('div', { class: 'row' },
-      h('button', { class: 'btn danger', onclick: () => { closePop(); newProj(); } }, 'Hepsini sil'),
-      h('button', { class: 'btn', onclick: closePop }, 'Vazgeç'))));
-  pop.hidden = false;
-  pop.style.left = Math.min(x, innerWidth - pop.offsetWidth - 8) + 'px';
-  pop.style.top = y + 6 + 'px';
-  pop.querySelector('.btn').focus();
+  confirmPop(x, y, 'Her şey silinsin mi?',
+    'İki moddaki notalar, akorlar, davul, vokal kaydı ve ses ayarları sıfırlanır. Yüklediğin sesler kalır. Notaları Ctrl+Z ile geri alabilirsin (vokal kaydı hariç).',
+    'Hepsini sil', newProj);
 }
 function newProj() {
   app.transport?.stop();
@@ -1534,7 +1585,13 @@ function newProj() {
   roll.fitAll();
   toast('Boş proje. Fikirler panelinden bir kalıp seç, çizmeye başla ya da Kayıt ile çal.');
 }
-$('#newbtn').onclick = (e) => { const r = e.currentTarget.getBoundingClientRect(); confirmNew(r.left, r.bottom); };
+$('#newbtn').onclick = (e) => {
+  const r = e.currentTarget.getBoundingClientRect(), song = app.p.mode === 'song';
+  confirmPop(r.left - 160, r.bottom, song ? 'Şarkı silinsin mi?' : 'Melodi silinsin mi?',
+    song ? 'Şarkı modundaki notalar, akorlar ve beat\'ler silinir. Melodi modundaki döngün, kanallar ve sesler kalır. Ctrl+Z geri alır.'
+      : 'Melodi modundaki notalar, akorlar ve davul ızgarası silinir. Şarkın, kanallar ve sesler kalır. Ctrl+Z geri alır.',
+    song ? 'Şarkıyı sil' : 'Melodiyi sil', clearMode);
+};
 $('#export').onclick = exportWav;
 
 // ---------------------------------------------------------------- keyboard

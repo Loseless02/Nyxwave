@@ -2,6 +2,19 @@ import { mtof } from '../music/theory.js';
 
 export const silentVoice = () => ({ end: 0, released: true, release() {}, kill() {} });
 
+// Two seconds of white noise per audio context, shared by every voice (hammer, bow, breath).
+const NOISE = new WeakMap();
+function noiseBuf(ctx) {
+  let b = NOISE.get(ctx);
+  if (!b) {
+    b = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+    const d = b.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    NOISE.set(ctx, b);
+  }
+  return b;
+}
+
 // Sampler voice: plays a user sample pitched from its root note.
 // opts: { root, oneShot (play to the end, ignore note length), loop }
 export function sampleVoice(ctx, buf, midi, t, dur, vel, out, detune = 0, env = { atk: 1, rel: 1 }, opts = {}) {
@@ -54,7 +67,19 @@ export function synthVoice(ctx, p, midi, t, dur, vel, out, detune = 0, env = { a
   const flt = ctx.createBiquadFilter();
   flt.type = 'lowpass';
   flt.Q.value = p.flt?.q ?? 0.5;
-  flt.connect(amp);
+  // formants: parallel band-pass peaks after the filter, [freq, q, gain] each; they make a
+  // vowel for voices ("aa") and a wooden body for bowed strings
+  if (p.formants) {
+    const sum = ctx.createGain();
+    for (const [ff, q, fg] of p.formants) {
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass'; bp.frequency.value = ff; bp.Q.value = q;
+      const gg = ctx.createGain();
+      gg.gain.value = fg;
+      flt.connect(bp).connect(gg).connect(sum);
+    }
+    sum.connect(amp);
+  } else flt.connect(amp);
   amp.connect(out);
 
   const sources = [];
@@ -77,7 +102,12 @@ export function synthVoice(ctx, p, midi, t, dur, vel, out, detune = 0, env = { a
       const of = f * Math.pow(2, o.o || 0);
       osc.frequency.value = of;
       const spread = n > 1 ? (i / (n - 1) - 0.5) * 2 : 0;
-      osc.detune.value = (o.d || 0) + spread * (o.spread || 0) + detune;
+      const cents = (o.d || 0) + spread * (o.spread || 0) + detune;
+      osc.detune.value = cents;
+      if (p.pitch) { // pitch envelope: start p.pitch.amt cents off and glide in (laser, bell strike)
+        osc.detune.setValueAtTime(cents + p.pitch.amt, t);
+        osc.detune.setTargetAtTime(cents, t, p.pitch.d / 3 + 0.001);
+      }
       const g = ctx.createGain();
       g.gain.value = (o.g ?? 0.5) / Math.sqrt(n);
       osc.connect(g);
@@ -104,6 +134,24 @@ export function synthVoice(ctx, p, midi, t, dur, vel, out, detune = 0, env = { a
     }
   }
 
+  // noise: { g, a, d, s, f, q } band-passed noise with its own envelope (piano hammer, bow, breath)
+  if (p.noise) {
+    const nz = p.noise;
+    const src = ctx.createBufferSource();
+    src.buffer = noiseBuf(ctx);
+    src.loop = true;
+    src.loopStart = Math.random(); // voices don't share the same hiss
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass'; bp.frequency.value = nz.f * (nz.kt ? Math.pow(f / 261.6, nz.kt) : 1); bp.Q.value = nz.q ?? 1;
+    const ng = ctx.createGain();
+    const na = nz.a ?? 0.002;
+    ng.gain.setValueAtTime(0, t);
+    ng.gain.linearRampToValueAtTime(nz.g * vel, t + na);
+    ng.gain.setTargetAtTime(nz.g * vel * (nz.s ?? 0), t + na, (nz.d ?? 0.05) / 3 + 0.001);
+    src.connect(bp).connect(ng).connect(amp);
+    sources.unshift(src); // keep an oscillator last: its onended frees the voice
+  }
+
   // Filter envelope
   const f0 = Math.min((p.flt?.f ?? 18000) * Math.pow(f / 261.6, p.flt?.kt ?? 0.3), 19000);
   flt.frequency.setValueAtTime(f0, t);
@@ -123,7 +171,8 @@ export function synthVoice(ctx, p, midi, t, dur, vel, out, detune = 0, env = { a
   const g = amp.gain;
   g.setValueAtTime(0, t);
   g.linearRampToValueAtTime(peak, t + a);
-  g.setTargetAtTime(peak * s, t + a, d / 3 + 0.001);
+  const dk = d * Math.pow(261.6 / f, p.amp.kt || 0); // amp.kt: high notes die away sooner (piano)
+  g.setTargetAtTime(peak * s, t + a, dk / 3 + 0.001);
 
   for (const src of sources) src.start(t);
   const last = sources[sources.length - 1];

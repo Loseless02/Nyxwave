@@ -214,6 +214,10 @@ body.popout .grip { display: none; }
 .trk .ms button.q.in { background: var(--green); color: #052012; border-color: transparent; animation: pulse 0.9s ease-in-out infinite; }
 .trk .ms button.q.out { background: var(--rec); color: #fff; border-color: transparent; animation: pulse 0.9s ease-in-out infinite; }
 .trk.muted .nm, .trk.muted .sub { opacity: 0.4; }
+/* filled channel: solid glowing bar + a small notes mark; empty: hollow bar */
+.trk:not(.filled) .bar { background: transparent; box-shadow: inset 0 0 0 1.5px var(--c); opacity: 0.55; }
+.trk .fill { display: inline-grid; place-items: center; margin-left: 6px; vertical-align: -1px; color: var(--c); }
+.trk .fill svg { width: 11px; height: 11px; fill: currentColor; filter: drop-shadow(0 0 3px var(--c)); }
 .trk .key { color: #55506b; font-size: 10px; margin-left: 5px; font-weight: 400; }
 
 /* sound / generic panel parts */

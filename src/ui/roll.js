@@ -651,17 +651,16 @@ export class Roll {
     const [x, y] = this.local(e);
     const view = this.flowing ? this.linesView() : this.edit;
     if (e.ctrlKey) {
-      // zoom around the cursor (lines view zooms both ways); far enough out to see a whole 64-bar song
+      // zoom around the cursor, both ways: far enough out to see a whole 64-bar song and
+      // every note top to bottom without scrolling
       const f = Math.exp(-e.deltaY * 0.0018);
       const anchorX = this.stepAt(x);
       this.pps = Math.max(this.minPps, Math.min(200, this.pps * f));
       this.setX0(anchorX - (x - GUT) / this.pps, true);
-      if (this.flowing) {
-        const anchorP = this.top - (y - HDR) / this.row;
-        view.row = Math.max(2.5, Math.min(64, view.row * f));
-        view.top = anchorP + (y - HDR) / view.row;
-        this.row = view.row; this.top = view.top;
-      }
+      const anchorP = view.top - (y - HDR) / view.row;
+      view.row = Math.max(2.5, (this.h - HDR) / 88, Math.min(64, view.row * f)); // stop once all 88 keys fit
+      view.top = Math.max(30, Math.min(127, anchorP + (y - HDR) / view.row));
+      this.row = view.row; this.top = view.top;
     } else if (e.altKey) {
       const anchor = this.top - (y - HDR) / view.row;
       view.row = Math.max(2.5, Math.min(64, view.row * Math.exp(-e.deltaY * 0.0018)));
