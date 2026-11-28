@@ -1,11 +1,11 @@
-import { load, newProject, normalize, autosave, History } from './state.js';
+import { load, newProject, normalize, autosave, History, dedupeNotes, cloneTrack, switchMode, partEnd, newBeatId, copyPattern, BAR_CHOICES, MAX_BARS } from './state.js';
 import { Engine, ECHO_TIMES } from './audio/engine.js';
-import { Transport, stepDur } from './audio/transport.js';
+import { Transport, stepDur, drumAt } from './audio/transport.js';
 import { Voice, CHARACTERS } from './audio/voice.js';
 import { renderSong, encodeWav } from './audio/render.js';
 import { PRESETS, PRESET_CATS, KITS } from './audio/presets.js';
 import { DRUM_ROWS } from './audio/drums.js';
-import { KEY_NAMES, SCALES, prefersFlat, detectChord, resolveChord, chordLabel, roman, diatonic, inScale, mod12, midiName } from './music/theory.js';
+import { KEY_NAMES, SCALES, prefersFlat, detectChord, resolveChord, chordLabel, roman, diatonic, inScale, mod12, midiName, scaleDeg, shiftInScale } from './music/theory.js';
 import { PROGRESSIONS, STYLES, applyProgression, autoFill, melodyIdea, randomProgression, setDrumStyle } from './music/generate.js';
 import { Roll } from './ui/roll.js';
 import { Live } from './ui/live.js';
@@ -14,7 +14,7 @@ import { Layout } from './ui/layout.js';
 import { Settings } from './ui/settings.js';
 import { sceneView, ROOM_PRESET } from './ui/scene.js';
 import { loadSettings, saveSettings } from './ui/keymap.js';
-import { library, loadLibrary, importFiles, removeSample, sampleName, ACCEPT } from './audio/samples.js';
+import { library, loadLibrary, importFiles, removeSample, sampleName, getBytes, addSample, ACCEPT } from './audio/samples.js';
 
 const $ = (s) => document.querySelector(s);
 function h(tag, props = {}, ...kids) {
@@ -41,9 +41,10 @@ const settings = loadSettings();
 const app = {
   p: load(),
   settings,
-  ui: { active: 'lead', mode: 'scale', octave: 4, drawLen: 2, selSet: new Set(), style: 'drive', withSong: true, drumRow: 'kick', fxOpen: false },
+  ui: { active: 'lead', mode: 'scale', octave: 4, drawLen: 2, selSet: new Set(), cursor: 0, style: 'drive', withSong: true, drumRow: 'kick', fxOpen: false, beat: null },
   rec: { on: false, a: 0, b: 32 },
-  hist: new History(),
+  hist: new History(), // undo for the mode you're in (Melodi / Şarkı)
+  histOther: new History(), // and for the other one
   engine: null,
   transport: null,
   voice: null,
@@ -70,7 +71,8 @@ app.ensureAudio = () => {
       onStep: (step, t) => {
         if (app.rec.on && settings.rec.metro && step % 4 === 0) app.engine.click(t, step % 16 === 0);
       },
-      onStop: () => { app.voice.stopPlayback(); if (app.rec.on) { app.rec.on = false; renderRec(); } },
+      onStop: () => { app.voice.stopPlayback(); if (app.rec.on) { app.rec.on = false; renderRec(); } renderPlay(); roll.dirty = true; },
+      loop: () => (app.p.loop?.on ? app.p.loop : null), // play loop set on the ruler
     });
     app.live.connectMidi();
   }
@@ -79,7 +81,7 @@ app.ensureAudio = () => {
   return true;
 };
 
-app.beginEdit = () => app.hist.push(app.p);
+app.beginEdit = () => { app.hist.push(app.p); renderUndo(); };
 app.changed = () => {
   app.transport?.invalidate();
   roll.dirty = true;
@@ -141,6 +143,7 @@ const layout = new Layout({
   settings, panels: PANELS, save: saveUi,
   onResize: () => { roll.dirty = true; scene?.render(); },
   onBlocked: () => toast('Pencere açılamadı'),
+  onMoved: (id) => { if (id === 'scene') renderScene(); else if (id === 'mic') renderMic(); },
   onPopupDoc: (d, w) => {
     d.addEventListener('keydown', onKeyDown);
     d.addEventListener('keyup', onKeyUp);
@@ -205,7 +208,7 @@ function togglePlay() {
   app.ensureAudio();
   if (app.voice.recording) { finishRec(); return; }
   if (app.transport.playing) app.transport.stop();
-  else app.transport.play(0);
+  else app.transport.play(roll.cursor); // from the start point on the ruler
   renderPlay();
   roll.dirty = true;
 }
@@ -215,10 +218,108 @@ function renderHeader() {
   $('#bpm').value = p.bpm;
   $('#key').replaceChildren(...KEY_NAMES.map((n, i) => h('option', { value: i, selected: i === p.key }, n)));
   $('#scale').replaceChildren(...Object.entries(SCALES).map(([id, s]) => h('option', { value: id, selected: id === p.scale }, s.name)));
-  $('#bars').value = String(p.bars);
+  renderBars();
   renderRec();
   renderPlay();
+  renderModes();
+  renderUndo();
 }
+// Song length. A beat pulled past the end grows the song to any length, so that one shows too.
+function renderBars() {
+  const n = app.p.bars, list = [...new Set([...BAR_CHOICES, n])].sort((a, b) => a - b);
+  $('#bars').replaceChildren(...list.map((v) => h('option', { value: v, selected: v === n }, `${v} ölçü`)));
+  $('#bars').title = app.p.mode === 'song' ? 'Şarkının uzunluğu (en çok 64 ölçü)' : 'Döngünün uzunluğu: Melodi modunda bu kadar ölçü tekrar eder';
+}
+
+// ---- undo / redo buttons ----
+function renderUndo() {
+  $('#undo').disabled = !app.hist.undo.length;
+  $('#redo').disabled = !app.hist.redo.length;
+}
+$('#undo').onclick = () => undoRedo(false);
+$('#redo').onclick = () => undoRedo(true);
+
+// ---- Melodi / Şarkı ----
+// Melodi: make loops, everything repeats. Şarkı: notes run in order up to 64 bars and drums
+// come from beat clips. The two keep their own notes, chords, length and undo; switching stops playback.
+function renderModes() {
+  for (const b of document.querySelectorAll('#modes [role=tab]')) {
+    b.setAttribute('aria-selected', String(b.dataset.m === app.p.mode));
+    b.tabIndex = b.dataset.m === app.p.mode ? 0 : -1;
+  }
+  $('#tosong').hidden = app.p.mode === 'song';
+  document.body.dataset.mode = app.p.mode;
+}
+const viewX = { loop: 0, song: 0 };
+function setMode(m) {
+  if (app.p.mode === m) return;
+  if (app.transport?.playing) app.transport.stop();
+  stopRecIfAny();
+  app.rec.on = false;
+  releaseKeys();
+  viewX[app.p.mode] = roll.x0t;
+  app.ui.cursor = switchMode(app.p, app.ui.cursor);
+  [app.hist, app.histOther] = [app.histOther, app.hist];
+  app.ui.selSet.clear();
+  app.ui.beat = null;
+  app.transport?.invalidate();
+  autosave(app.p);
+  renderHeader(); renderTracks(); renderDrums(); renderIdeas(); renderMic(); renderLoop();
+  roll.setX0(viewX[m], true);
+  roll.dirty = true;
+  toast(m === 'song'
+    ? 'Şarkı: notalar sırayla çalar, davul üstteki beat şeridinden gelir. Melodi modundaki döngün ayrı duruyor.'
+    : 'Melodi: döngü yap, her şey tekrar eder. Bitince sekmelerin arasındaki → ile şarkının sonuna ekle.');
+}
+for (const b of document.querySelectorAll('#modes [role=tab]')) b.onclick = () => setMode(b.dataset.m);
+$('#modes').addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  e.preventDefault();
+  setMode(app.p.mode === 'loop' ? 'song' : 'loop');
+  document.querySelector(`#modes [data-m="${app.p.mode}"]`).focus();
+});
+
+// The inactive mode's content as an undo snapshot (so edits sent to it can be undone there).
+function otherSnap() {
+  const o = app.p.other;
+  return JSON.stringify({
+    chords: o.chords, bars: o.bars, beats: o.beats,
+    tracks: app.p.tracks.map((t) => (t.kind === 'synth' ? { ...t, notes: o.notes[t.id] || [] } : t)),
+  });
+}
+// Melodi → Şarkı: the loop (notes, chords and, if any, its beat) goes after the song's last
+// note or beat. withNotes false: only the beat.
+function sendToSong(withNotes = true) {
+  const p = app.p, song = p.other, len = p.bars * 16;
+  if (p.mode !== 'loop' || !song) return;
+  const dr = p.tracks.find((t) => t.kind === 'drums');
+  const hasBeat = Object.values(dr.pattern).some((r) => r.some(Boolean));
+  const parts = withNotes ? p.tracks.filter((t) => t.kind === 'synth').map((t) => [t, t.notes.filter((n) => n.s < len)]).filter(([, ns]) => ns.length) : [];
+  if (!parts.length && !hasBeat) { toast(withNotes ? 'Döngü boş: önce nota ya da beat yap' : 'Beat boş: önce Davul ızgarasına vuruş koy'); return; }
+  const at = partEnd(song);
+  if (at + len > MAX_BARS * 16) { toast(`Şarkı en çok ${MAX_BARS} ölçü olabilir, bu döngü sığmıyor`); return; }
+  app.histOther.pushSnap(otherSnap());
+  for (const [t, ns] of parts) {
+    const into = (song.notes[t.id] ||= []);
+    for (const n of ns) into.push({ ...n, s: at + n.s, l: Math.min(n.l, len - n.s) });
+    song.notes[t.id] = dedupeNotes(into);
+  }
+  const bars = Math.ceil((at + len) / 16), wasEmpty = at === 0;
+  while (song.chords.length < bars) song.chords.push(null);
+  if (withNotes) for (let i = 0; i < p.bars; i++) if (p.chords[i]) song.chords[at / 16 + i] = { ...p.chords[i] };
+  let beat = null;
+  if (hasBeat) {
+    beat = { id: newBeatId(song.beats), s: at, n: len, pat: copyPattern(dr.pattern) };
+    beat.name = 'Beat ' + beat.id.slice(1);
+    song.beats.push(beat);
+  }
+  song.bars = wasEmpty ? bars : Math.max(song.bars, bars); // an empty song becomes exactly this long
+  autosave(p);
+  const where = `${at / 16 + 1}–${bars}. ölçü`;
+  const what = [parts.length && 'notalar', beat && beat.name].filter(Boolean).join(' ve ');
+  toast(`Şarkıya eklendi (${where}): ${what}. Şarkı moduna geçip sürükleyebilir, beat'i ucundan çekip uzatabilirsin.`);
+}
+$('#tosong').onclick = () => sendToSong(true);
 
 $('#play').onclick = togglePlay;
 
@@ -298,34 +399,26 @@ function afterKeyChange() {
   buildPiano();
   renderIdeas();
 }
+// The length only decides how much plays. Notes and chords past the end are kept (shown dimmed)
+// and come back when the song gets longer again; nothing is ever cut or copied.
 $('#bars').onchange = (e) => {
-  const nb = +e.target.value, p = app.p, ob = p.bars;
-  if (nb === ob) return;
+  const nb = +e.target.value, p = app.p;
+  if (nb === p.bars) return;
   app.beginEdit();
-  const total = nb * 16, oldTotal = ob * 16;
-  for (const t of p.tracks) {
-    if (t.kind !== 'synth') continue;
-    if (nb > ob) {
-      const copy = [];
-      for (let k = 1; k * oldTotal < total; k++) for (const n of t.notes) if (n.s + k * oldTotal < total) copy.push({ ...n, s: n.s + k * oldTotal });
-      t.notes.push(...copy);
-    } else {
-      t.notes = t.notes.filter((n) => n.s < total);
-      for (const n of t.notes) n.l = Math.min(n.l, total - n.s);
-    }
-  }
-  p.chords = Array.from({ length: nb }, (_, i) => p.chords[i % ob] ?? null);
+  while (p.chords.length < nb) p.chords.push(null);
   p.bars = nb;
-  const vt = app.vtrack();
-  vt.startBar = Math.min(vt.startBar, nb - 1);
   app.changed();
+  renderBars();
   renderMic();
 };
 
 $('#filebtn').onclick = (e) => {
   const r = e.currentTarget.getBoundingClientRect();
   openMenu(r.left, r.bottom, [
-    ['Yeni proje…', () => confirmNew(r.left, r.bottom)], ['Aç…', openProject], ['Kaydet…', saveProject],
+    [projectFile ? `Kaydet (${baseName(projectFile)}) · Ctrl+S` : 'Kaydet (.nyx)… · Ctrl+S', () => saveProject(false)],
+    ['Farklı kaydet… · Ctrl+Shift+S', () => saveProject(true)],
+    ['Proje aç (.nyx)… · Ctrl+O', openProject],
+    ['WAV olarak dışa aktar… · Ctrl+E', exportWav], ['Yeni proje…', () => confirmNew(r.left, r.bottom)],
   ]);
 };
 $('#settingsbtn').onclick = () => settingsDlg.show('keys');
@@ -385,17 +478,50 @@ function renderTracks() {
       scene?.render();
       roll.dirty = true;
     };
+    const menu = (e) => { e.preventDefault(); e.stopPropagation(); openTrackMenu(t, e.clientX, e.clientY); };
     return h('div', {
       class: 'trk' + (muted ? ' muted' : ''), role: 'option', tabindex: 0, 'aria-selected': String(t.id === app.ui.active),
       style: `--c:${t.color}`, onclick: () => selectTrack(t.id),
       onkeydown: (e) => { if (e.key === 'Enter') selectTrack(t.id); },
+      oncontextmenu: t.kind === 'synth' ? menu : null,
     },
     h('span', { class: 'bar' }),
-    h('div', { class: 'info' }, h('div', { class: 'nm' }, t.name, h('span', { class: 'key' }, String(i + 1))), h('div', { class: 'sub' }, trackSub(t))),
+    h('div', { class: 'info' }, h('div', { class: 'nm' }, t.name, i < 7 ? h('span', { class: 'key' }, String(i + 1)) : null), h('div', { class: 'sub' }, trackSub(t))),
     h('div', { class: 'ms' },
+      t.kind === 'synth' ? h('button', { class: 'more', title: 'Çoğalt, altına yeni kanal ekle, sil', 'aria-label': `${t.name} kanal menüsü`, 'aria-haspopup': 'menu', onclick: menu }, '⋯') : null,
       h('button', { class: 'm', 'aria-pressed': String(t.mute), title: 'Sustur', 'aria-label': `${t.name} sustur`, onclick: flip('mute') }, 'M'),
       h('button', { class: 's', 'aria-pressed': String(t.solo), title: 'Sadece bunu çal', 'aria-label': `${t.name} solo`, onclick: flip('solo') }, 'S')));
   })));
+}
+
+// Channel menu: duplicate a part ("Melodi 2" under "Melodi"), add an empty one with the same
+// sound, or remove a channel you added. All undoable.
+function openTrackMenu(t, x, y) {
+  const items = [
+    ['Çoğalt (notalarıyla birlikte)', () => addTrack(t, true)],
+    ['Altına boş kanal ekle (aynı ses)', () => addTrack(t, false)],
+  ];
+  if (t.base) items.push(['Kanalı sil', () => removeTrack(t)]);
+  openMenu(x, y, items);
+}
+function addTrack(src, withNotes) {
+  app.beginEdit();
+  const t = cloneTrack(app.p, src, withNotes);
+  app.engine?.applyTracks(app.p.tracks);
+  app.changed();
+  selectTrack(t.id);
+  scene?.render();
+  toast(`${t.name} eklendi${withNotes ? ': aynı ses ve notalar' : ': aynı ses, boş'}. Sesini Ses & Efekt'ten değiştirebilirsin.`);
+}
+function removeTrack(t) {
+  app.beginEdit();
+  app.p.tracks = app.p.tracks.filter((x) => x !== t);
+  if (app.ui.active === t.id) app.ui.active = null;
+  app.applyMix();
+  app.changed();
+  selectTrack(t.base);
+  scene?.render();
+  toast(`${t.name} silindi · Ctrl+Z geri alır`);
 }
 
 // "Ses & Efekt": every channel gets the same, progressively disclosed set of controls.
@@ -476,6 +602,7 @@ function renderTools() {
   seg($('#len'), app.ui.drawLen, (v) => { app.ui.drawLen = +v; renderTools(); });
   $('#oct').textContent = 'Oktav ' + app.ui.octave;
   applyView();
+  renderLoop();
 }
 function applyView() {
   seg($('#view'), settings.view || 'auto', (v) => { settings.view = v; saveUi(); applyView(); });
@@ -636,8 +763,75 @@ function openChordPicker(bar, x, y) {
 app.openChordPicker = openChordPicker;
 function closePop() { $('#popover').hidden = true; }
 document.addEventListener('pointerdown', (e) => {
-  if (!$('#popover').hidden && !e.target.closest('#popover, #filebtn, #recopt, #newbtn') && e.target.id !== 'roll') closePop();
+  if (!$('#popover').hidden && !e.target.closest('#popover, #filebtn, #recopt, #newbtn, #loopbtn') && e.target.id !== 'roll') closePop();
 });
+
+// ---------------------------------------------------------------- play loop (ruler)
+// Drag on the ruler to draw a loop; playback then repeats that range. From its menu a
+// channel's part inside the loop can be repeated until the end of the song.
+function loopLabel(L) {
+  if (L.a % 16 === 0 && L.b % 16 === 0) {
+    const a = L.a / 16 + 1, b = L.b / 16;
+    return a === b ? `${a}. ölçü` : `${a}–${b}. ölçü`;
+  }
+  const pos = (s) => `${Math.floor(s / 16) + 1}.${Math.floor((s % 16) / 4) + 1}`;
+  return `${pos(L.a)} → ${pos(L.b)}`;
+}
+function renderLoop() {
+  const L = app.p.loop, b = $('#loopbtn');
+  b.setAttribute('aria-pressed', String(!!L?.on));
+  b.title = L
+    ? `Döngü ${L.on ? 'açık' : 'kapalı'}: ${loopLabel(L)}. Tıkla: aç/kapa · sağ tık: sona kadar tekrarla · kenarlarını cetvelde sürükle`
+    : 'Döngü: üstteki ölçü cetvelinde sürükleyerek bir aralık seç (ya da buna tıkla) · sağ tık: menü';
+}
+app.loopChanged = () => { renderLoop(); autosave(app.p); roll.dirty = true; };
+function toggleLoop() {
+  const total = app.p.bars * 16;
+  if (!app.p.loop) {
+    const a = Math.floor(roll.cursor / 16) * 16;
+    app.p.loop = { a, b: Math.min(total, a + 32), on: true };
+    toast(`Döngü: ${loopLabel(app.p.loop)}. Kenarlarını cetvelde sürükle · sağ tık: sona kadar tekrarla`);
+  } else app.p.loop.on = !app.p.loop.on;
+  app.loopChanged();
+}
+function openLoopMenu(x, y) {
+  const L = app.p.loop, tr = app.track;
+  if (!L) { openMenu(x, y, [['Döngü oluştur (2 ölçü)', toggleLoop]]); return; }
+  const lb = loopLabel(L);
+  openMenu(x, y, [
+    [L.on ? 'Döngüyü kapat' : 'Döngüyü aç', toggleLoop],
+    ...(tr.kind === 'synth' ? [[`${tr.name}: ${lb} şarkı sonuna kadar tekrarlasın`, () => repeatLoop([tr])]] : []),
+    [`Tüm kanallar: ${lb} sonuna kadar tekrarlasın`, () => repeatLoop(app.p.tracks.filter((t) => t.kind === 'synth'))],
+    ['Döngüyü kaldır', () => { app.p.loop = null; app.loopChanged(); }],
+  ]);
+}
+app.openLoopMenu = openLoopMenu;
+// What a channel plays inside the loop is laid down again and again until the song ends
+// (whatever came after the loop on that channel is replaced). One undo step.
+function repeatLoop(tracks) {
+  const L = app.p.loop, total = app.p.bars * 16;
+  const a = L.a, b = Math.min(L.b, total), len = b - a;
+  if (len <= 0 || b >= total) { toast('Döngü şarkının sonuna dayanıyor: sonrasında tekrar edecek yer yok'); return; }
+  const parts = tracks.map((t) => [t, t.notes.filter((n) => n.s >= a && n.s < b)]).filter(([, ns]) => ns.length);
+  if (!parts.length) { toast(`Döngü aralığında (${loopLabel(L)}) nota yok`); return; }
+  app.beginEdit();
+  for (const [t, ns] of parts) {
+    const out = t.notes.filter((n) => n.s < b || n.s >= total); // notes kept past the end stay
+    for (let off = len; a + off < total; off += len) {
+      for (const n of ns) {
+        const s = n.s + off;
+        if (s < total) out.push({ ...n, s, l: Math.min(n.l, b - n.s, total - s) });
+      }
+    }
+    t.notes = out;
+  }
+  app.ui.selSet.clear();
+  app.changed();
+  const times = Math.ceil((total - b) / len);
+  toast(`${parts.map(([t]) => t.name).join(', ')}: ${loopLabel(L)} sona kadar ${times} kez daha çalacak · Ctrl+Z geri alır`);
+}
+$('#loopbtn').onclick = toggleLoop;
+$('#loopbtn').oncontextmenu = (e) => { e.preventDefault(); const r = e.currentTarget.getBoundingClientRect(); openLoopMenu(r.left - 120, r.bottom); };
 
 let chordVoices = [];
 function playChord(c, dur = 0.9) {
@@ -651,16 +845,36 @@ function playChord(c, dur = 0.9) {
 
 // ---------------------------------------------------------------- drums
 let drumCells = [], drumNames = {}, paint = null;
+// What the Davul panel edits: Melodi's drum grid, or in Şarkı mode the selected beat clip.
+function drumTarget() {
+  if (app.p.mode !== 'song') return { pat: app.p.tracks.find((t) => t.kind === 'drums').pattern, beat: null };
+  const b = app.p.beats.find((x) => x.id === app.ui.beat);
+  return b ? { pat: b.pat, beat: b } : null;
+}
 function renderDrums() {
-  const dr = app.p.tracks.find((t) => t.kind === 'drums');
-  const top = h('div', { class: 'drumbar' },
-    ...STYLES.map((s) => h('button', { class: 'btn sm', title: `${s.name} davul düzeni`, onclick: () => { app.beginEdit(); setDrumStyle(dr, s.id); app.changed(); renderDrums(); } }, s.name)),
-    h('button', { class: 'btn sm', onclick: () => { app.beginEdit(); for (const k in dr.pattern) dr.pattern[k].fill(0); app.changed(); renderDrums(); } }, 'Temizle'),
-    h('span', { class: 'grow' }),
-    knob({ label: 'Swing', value: app.p.swing, def: 0, color: '#a98bff', title: 'Swing: sekizlikleri sallandırır', onInput: (v) => { app.p.swing = v; autosave(app.p); } }).el);
-  const grid = h('div', { class: 'drumgrid', role: 'grid', 'aria-label': 'Davul adımları' });
+  const dr = app.p.tracks.find((t) => t.kind === 'drums'), tg = drumTarget();
+  layout.setTitle('drums', tg?.beat ? 'Davul · ' + tg.beat.name : 'Davul');
+  const swing = knob({ label: 'Swing', value: app.p.swing, def: 0, color: '#a98bff', title: 'Swing: sekizlikleri sallandırır', onInput: (v) => { app.p.swing = v; autosave(app.p); } }).el;
   drumCells = Array.from({ length: 16 }, () => []);
   drumNames = {};
+  drumNow = -1;
+  if (!tg) { // Şarkı mode with no beat clip picked
+    B.drums.replaceChildren(
+      h('p', { class: 'note' }, 'Şarkıda davul, nota alanının üstündeki beat şeridindeki çubuklardan çalar. Düzenlemek için bir beat\'e tıkla.'),
+      h('div', { class: 'row' },
+        h('button', { class: 'btn accent', onclick: () => addBeat(dr.pattern, null) }, "Melodi'deki beat'i ekle"),
+        h('button', { class: 'btn', onclick: () => addBeat(null, null) }, 'Boş beat ekle')),
+      h('div', { class: 'drumbar' }, h('span', { class: 'grow' }), swing));
+    return;
+  }
+  const pat = tg.pat;
+  const top = h('div', { class: 'drumbar' },
+    ...STYLES.map((s) => h('button', { class: 'btn sm', title: `${s.name} davul düzeni`, onclick: () => { app.beginEdit(); setDrumStyle({ pattern: pat }, s.id); app.changed(); renderDrums(); } }, s.name)),
+    h('button', { class: 'btn sm', onclick: () => { app.beginEdit(); for (const k in pat) pat[k].fill(0); app.changed(); renderDrums(); } }, 'Temizle'),
+    app.p.mode === 'loop' ? h('button', { class: 'btn sm accent', title: 'Bu beat\'i şarkıya çubuk olarak ekle (şarkının sonuna). Şarkı modunda sürükle, ucundan çekip uzat.', onclick: () => sendToSong(false) }, 'Şarkıya aktar') : null,
+    h('span', { class: 'grow' }),
+    swing);
+  const grid = h('div', { class: 'drumgrid', role: 'grid', 'aria-label': 'Davul adımları' });
   for (const row of DRUM_ROWS) {
     const name = h('button', {
       class: 'rn' + (app.ui.drumRow === row.id ? ' sel' : ''), title: 'Seç ve dinle',
@@ -669,17 +883,18 @@ function renderDrums() {
     drumNames[row.id] = name;
     grid.append(name);
     for (let s = 0; s < 16; s++) {
-      const v = dr.pattern[row.id][s];
+      const v = pat[row.id][s];
       const cell = h('button', { class: `st${s % 4 === 0 ? ' q' : ''}${v ? ' v' + v : ''}`, 'aria-label': `${row.name} ${s + 1}. adım`, 'aria-pressed': String(!!v) });
       const apply = (val) => {
-        dr.pattern[row.id][s] = val;
+        pat[row.id][s] = val;
         cell.className = `st${s % 4 === 0 ? ' q' : ''}${val ? ' v' + val : ''}`;
         cell.setAttribute('aria-pressed', String(!!val));
+        if (tg.beat) roll.dirty = true; // the clip's dots
       };
       cell.addEventListener('pointerdown', (e) => {
         e.preventDefault();
         app.beginEdit();
-        const cur = dr.pattern[row.id][s];
+        const cur = pat[row.id][s];
         const val = e.shiftKey || e.button === 2 ? (cur === 2 ? 0 : 2) : cur ? 0 : 1;
         paint = { row: row.id, val };
         apply(val);
@@ -688,7 +903,7 @@ function renderDrums() {
       });
       cell.addEventListener('pointerenter', () => { if (paint && paint.row === row.id) { apply(paint.val); autosave(app.p); } });
       cell.addEventListener('contextmenu', (e) => e.preventDefault());
-      cell.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); app.beginEdit(); apply(dr.pattern[row.id][s] ? 0 : 1); autosave(app.p); } });
+      cell.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); app.beginEdit(); apply(pat[row.id][s] ? 0 : 1); autosave(app.p); } });
       drumCells[s].push(cell);
       grid.append(cell);
     }
@@ -705,8 +920,9 @@ function renderDrums() {
     knob({ label: 'Perde', value: rp.tune, min: -12, max: 12, def: 0, step: 1, color: '#a98bff', fmt: (v) => (v > 0 ? '+' : '') + v, onInput: setRow('tune') }).el,
     knob({ label: 'Uzunluk', value: rp.decay, min: 0.3, max: 2.5, def: 1, color: '#a98bff', fmt: (v) => v.toFixed(1) + '×', onInput: setRow('decay') }).el,
     h('span', { class: 'note' }, 'Shift+tık: vurgulu vuruş'));
-  B.drums.replaceChildren(top, grid, tweak);
-  drumNow = -1;
+  const b = tg.beat;
+  const info = b ? h('p', { class: 'note' }, `${b.name}: ${b.s / 16 + 1}. ölçüden başlar, ${b.n / 16} kez çalar. Burada değiştirdiğin her tekrarına yansır. Şeritte ucundan çek: uzat.`) : null;
+  B.drums.replaceChildren(...[info, top, grid, tweak].filter(Boolean));
 }
 window.addEventListener('pointerup', () => { paint = null; });
 app.drumFlash = (row) => {
@@ -715,9 +931,75 @@ app.drumFlash = (row) => {
   el.classList.add('hit');
   setTimeout(() => el.classList.remove('hit'), 140);
 };
+
+// ---- beat clips (Şarkı mode) ----
+function selectBeat(id) {
+  if (app.ui.beat === id) return;
+  app.ui.beat = id;
+  if (id) layout.open('drums');
+  renderDrums();
+  roll.dirty = true;
+}
+app.selectBeat = selectBeat;
+// A beat running past the end makes the song longer (up to 64 bars).
+app.beatsChanged = () => {
+  const p = app.p, need = Math.ceil(p.beats.reduce((e, b) => Math.max(e, b.s + b.n), 0) / 16);
+  if (need > p.bars) {
+    p.bars = Math.min(MAX_BARS, need);
+    while (p.chords.length < p.bars) p.chords.push(null);
+    renderBars();
+  }
+  app.changed();
+  renderDrums();
+};
+// src: pattern to copy (null = empty); at: start step (null = after the last beat)
+function addBeat(src, at, n = null) {
+  const p = app.p, max = MAX_BARS * 16;
+  const s = at ?? p.beats.reduce((e, b) => Math.max(e, b.s + b.n), 0);
+  if (s + 16 > max) { toast(`Şarkı en çok ${MAX_BARS} ölçü olabilir`); return; }
+  app.beginEdit();
+  const len = n ?? 16 * (src ? Math.min(p.other?.bars || 4, 8) : 4);
+  const b = { id: newBeatId(p.beats), s, n: Math.min(len, max - s), pat: copyPattern(src || {}) };
+  b.name = 'Beat ' + b.id.slice(1);
+  p.beats.push(b);
+  app.ui.beat = null;
+  selectBeat(b.id);
+  app.beatsChanged();
+  toast(`${b.name}: ${s / 16 + 1}. ölçü. Sürükle: taşı · ucundan çek: tekrarlayarak uzat`);
+}
+function removeBeat(b) {
+  app.beginEdit();
+  app.p.beats = app.p.beats.filter((x) => x !== b);
+  if (app.ui.beat === b.id) app.ui.beat = null;
+  app.changed();
+  renderDrums();
+  toast(`${b.name} silindi · Ctrl+Z geri alır`);
+}
+function openBeatMenu(b, x, y, step) {
+  const dr = app.p.tracks.find((t) => t.kind === 'drums');
+  if (!b) {
+    openMenu(x, y, [
+      ["Melodi'deki beat'i buraya koy", () => addBeat(dr.pattern, step)],
+      ['Boş beat koy', () => addBeat(null, step)],
+    ]);
+    return;
+  }
+  selectBeat(b.id);
+  openMenu(x, y, [
+    ['Çoğalt (hemen sağına)', () => addBeat(b.pat, b.s + b.n, b.n)],
+    ['Sil', () => removeBeat(b)],
+  ]);
+}
+app.openBeatMenu = openBeatMenu;
+
 let drumNow = -1;
+// Light up the step that's playing, if it's the pattern shown in the panel.
 function updateDrumNow(pos) {
-  const s = pos == null ? -1 : Math.floor(pos) % 16;
+  let s = -1;
+  if (pos != null) {
+    const hit = drumAt(app.p, Math.floor(pos)), tg = drumTarget();
+    if (hit && tg && hit[0] === tg.pat) s = hit[1];
+  }
   if (s === drumNow) return;
   drumCells[drumNow]?.forEach((c) => c.classList.remove('now'));
   drumCells[s]?.forEach((c) => c.classList.add('now'));
@@ -899,7 +1181,7 @@ function useProgression(degs, name) {
   app.changed();
   renderDrums();
   roll.fitAll();
-  toast(`${name}: akorlar, pad, bas, arp ve davul hazır`);
+  toast(`${name}: akorlar, pad, bas, arp${app.p.mode === 'song' ? '' : ' ve davul'} hazır`);
   if (!app.transport?.playing) { app.ensureAudio(); app.transport.play(0); renderPlay(); }
 }
 function doMelody() {
@@ -946,7 +1228,7 @@ function renderScene() {
     h('div', { class: 'scenewrap' }, scene.el),
     sceneCtl,
     h('div', { class: 'row' },
-      h('button', { class: 'btn sm', onclick: () => { for (const t of app.p.tracks) { const r = ROOM_PRESET[t.id]; t.pos = { x: r.x, y: r.y, z: r.z }; t.mirror = !!r.mirror; } app.applyMix(); scene.render(); renderSceneControls(); } }, 'Oda düzeni'),
+      h('button', { class: 'btn sm', onclick: () => { for (const t of app.p.tracks) { const r = ROOM_PRESET[t.id] || ROOM_PRESET[t.base]; t.pos = { x: r.x, y: r.y, z: r.z }; t.mirror = !!r.mirror; } app.applyMix(); scene.render(); renderSceneControls(); } }, 'Oda düzeni'),
       h('button', { class: 'btn sm', onclick: () => { for (const t of app.p.tracks) { t.pos = { x: 0, y: 0, z: 0 }; t.orbit = 0; } app.applyMix(); scene.render(); renderSceneControls(); } }, 'Hepsini ortala')),
     h('p', { class: 'note' }, m.spatial === '3d'
       ? 'Noktaları sürükle: ses o yönden gelir. Uzaklaştıkça kısılır, matlaşır ve odaya karışır; arkadakiler daha boğuk, yukarıdakiler daha parlak. Ayna açık sesler iki kulakta simetrik çalar.'
@@ -977,7 +1259,7 @@ function renderMic() {
     h('div', {}, h('i'), app.voice?.recording ? 'Durdur' : 'Kaydet'));
   waveCanvas = h('canvas', { width: 700, height: 100, 'aria-label': 'Kayıt dalga biçimi' });
   const bars = h('select', { 'aria-label': 'Kaydın başladığı ölçü', onchange: (e) => { vt.startBar = +e.target.value; autosave(app.p); roll.dirty = true; } },
-    Array.from({ length: app.p.bars }, (_, i) => h('option', { value: i, selected: i === vt.startBar }, `${i + 1}. ölçüden`)));
+    Array.from({ length: Math.max(app.p.bars, vt.startBar + 1) }, (_, i) => h('option', { value: i, selected: i === vt.startBar }, `${i + 1}. ölçüden`)));
   const pitch = knob({ label: 'Perde', value: vt.pitch, min: -12, max: 12, def: 0, step: 1, color: '#a6e83a', fmt: (v) => (v > 0 ? '+' : '') + v, title: 'Yarım ton', onInput: (v) => { vt.pitch = v; autosave(app.p); app.voice?.refreshMonitor(); } });
   B.mic.replaceChildren(
     h('div', { class: 'mictop' }, recBtn,
@@ -1048,10 +1330,14 @@ async function finishRec() {
 }
 
 // ---------------------------------------------------------------- files
-async function saveBytes(bytes, kind, name) {
+// path: write straight over this existing project file (no dialog). Names and paths travel
+// percent-encoded because header values must be ASCII.
+async function saveBytes(bytes, kind, name, path = null) {
   if (TAURI?.core) {
-    const path = await TAURI.core.invoke('save_file', bytes, { headers: { 'x-kind': kind, 'x-name': name } });
-    return path || null;
+    const headers = { 'x-kind': kind, 'x-name': encodeURIComponent(name) };
+    if (path) headers['x-path'] = encodeURIComponent(path);
+    const out = await TAURI.core.invoke('save_file', bytes, { headers });
+    return out || null;
   }
   const url = URL.createObjectURL(new Blob([bytes]));
   const a = h('a', { href: url, download: name });
@@ -1078,29 +1364,97 @@ async function exportVoice() {
     if (path) toast('Kaydedildi: ' + path);
   } catch (err) { console.error(err); toast('Dışa aktarılamadı'); }
 }
-async function saveProject() {
-  const bytes = new TextEncoder().encode(JSON.stringify(app.p, null, 1));
+// A .nyx project file holds everything needed to carry on exactly where you left off: the song
+// (notes, chords, channels, mix, loop), the vocal take, the imported sounds it uses, and where
+// you were (channel, start point). Sounds and the take are packed in as base64 under `files`.
+function toB64(bytes) {
+  const u = new Uint8Array(bytes);
+  let s = '';
+  for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function fromB64(b64) {
+  const s = atob(b64), u = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+  return u.buffer;
+}
+function usedSamples(p) {
+  const ids = new Set();
+  for (const t of p.tracks) {
+    if (t.preset?.startsWith('smp:') && t.preset.length > 4) ids.add(t.preset.slice(4));
+    for (const r of Object.values(t.rows || {})) if (r.sample) ids.add(r.sample);
+  }
+  return [...ids];
+}
+// The project file you opened or last saved: "Kaydet" writes back to it, "Farklı kaydet" asks.
+// Remembered across restarts, since the autosave brings that same project back.
+const FILE_KEY = 'nyxwave.file';
+let projectFile = null;
+try { projectFile = localStorage.getItem(FILE_KEY); } catch { /* storage blocked */ }
+function setProjectFile(path) {
+  projectFile = path || null;
+  try { if (projectFile) localStorage.setItem(FILE_KEY, projectFile); else localStorage.removeItem(FILE_KEY); } catch { /* */ }
+}
+const baseName = (path) => path.split(/[\\/]/).pop();
+
+async function saveProject(as = false) {
+  toast('Proje hazırlanıyor…');
   try {
-    const path = await saveBytes(bytes, 'nyx', 'sarki.nyx');
-    if (path) toast('Proje kaydedildi');
+    const files = { ui: { active: app.ui.active, cursor: app.ui.cursor || 0 }, samples: [] };
+    for (const id of usedSamples(app.p)) {
+      const bytes = await getBytes(id);
+      if (bytes) files.samples.push({ id, name: sampleName(id), data: toB64(bytes) });
+    }
+    const take = app.voice?.take;
+    if (take) files.take = { rate: take.rate, wav: toB64(encodeWav(take.buf)) };
+    const bytes = new TextEncoder().encode(JSON.stringify({ ...app.p, files }));
+    const target = !as && TAURI?.core ? projectFile : null;
+    const path = await saveBytes(bytes, 'nyx', projectFile ? baseName(projectFile) : 'sarki.nyx', target);
+    if (!path) return;
+    if (TAURI?.core) setProjectFile(path);
+    const extra = [take && 'vokal kaydı', files.samples.length && `${files.samples.length} yüklenen ses`].filter(Boolean);
+    toast(`Kaydedildi: ${baseName(path)}${extra.length ? ' (' + extra.join(', ') + ' dahil)' : ''}`);
   } catch (err) { console.error(err); toast('Kaydedilemedi'); }
 }
 async function openProject() {
-  let text = null;
+  let text = null, path = null;
   try {
-    if (TAURI?.core) text = await TAURI.core.invoke('open_project');
-    else {
+    if (TAURI?.core) {
+      const res = await TAURI.core.invoke('open_project');
+      if (res) [path, text] = res;
+    } else {
       const inp = h('input', { type: 'file', accept: '.nyx,.json' });
       text = await new Promise((res) => { inp.onchange = () => inp.files[0]?.text().then(res); inp.click(); });
     }
     if (!text) return;
+    const raw = JSON.parse(text);
+    const files = raw.files || {};
+    delete raw.files; // packed audio never goes into the autosave
+    let missing = 0;
+    for (const s of files.samples || []) if (!(await addSample({ id: s.id, name: s.name, bytes: fromB64(s.data) }))) missing++;
+    let take = null;
+    if (files.take?.wav) {
+      app.ensureAudio();
+      try { take = { buf: await app.engine.ctx.decodeAudioData(fromB64(files.take.wav)), rate: files.take.rate || 1 }; } catch { missing++; }
+    }
+    const prevMode = app.p.mode;
     app.beginEdit();
     app.transport?.stop();
-    app.p = normalize(JSON.parse(text));
+    app.p = normalize(raw);
+    // each mode keeps its own undo: the snapshot from before opening stays with the mode it came from
+    if (app.p.mode !== prevMode) [app.hist, app.histOther] = [app.histOther, app.hist];
+    if (app.voice) { app.voice.stopPlayback(); app.voice.take = take; }
     app.ui.selSet.clear();
+    app.ui.beat = null;
+    app.ui.cursor = files.ui?.cursor || 0;
+    if (files.ui?.active && app.p.tracks.some((t) => t.id === files.ui.active)) app.ui.active = files.ui.active;
     autosave(app.p);
     applyAll();
-    toast('Proje açıldı');
+    if (files.samples?.length) afterLibraryChange();
+    roll.fitAll();
+    if (path) setProjectFile(path);
+    const nm = path ? baseName(path) + ' açıldı' : 'Proje açıldı';
+    toast(missing ? `${nm}, ama ${missing} ses okunamadı` : `${nm}: kaldığın yerden devam et · Ctrl+S aynı dosyaya kaydeder`);
   } catch (err) { console.error(err); toast('Bu dosya açılamadı'); }
 }
 // "Yeni": wipe everything (notes, chords, drums, vocal take, mix) after a confirm.
@@ -1120,12 +1474,18 @@ function confirmNew(x, y) {
 }
 function newProj() {
   app.transport?.stop();
+  const prevMode = app.p.mode;
   app.beginEdit();
+  if (app.p.other) app.histOther.pushSnap(otherSnap()); // the other mode's notes can come back too
   const fresh = newProject(false);
   for (const k of Object.keys(app.p)) delete app.p[k];
   Object.assign(app.p, fresh);
+  if (app.p.mode !== prevMode) [app.hist, app.histOther] = [app.histOther, app.hist];
   if (app.voice) { app.voice.stopPlayback(); app.voice.take = null; }
   app.ui.selSet.clear();
+  app.ui.beat = null;
+  app.ui.cursor = 0;
+  setProjectFile(null); // a new song: the next Kaydet asks where
   autosave(app.p);
   applyAll();
   roll.fitAll();
@@ -1137,14 +1497,18 @@ $('#export').onclick = exportWav;
 // ---------------------------------------------------------------- keyboard
 const pressed = new Map();
 function undoRedo(fwd) {
+  // The drum grid is Melodi's beat: undo in Şarkı mode must not wind it back.
+  const dr = app.p.tracks.find((t) => t.kind === 'drums'), keep = app.p.mode === 'song' ? dr?.pattern : null;
   const ok = fwd ? app.hist.fwd(app.p) : app.hist.back(app.p);
   if (!ok) return;
+  if (keep) { const nd = app.p.tracks.find((t) => t.kind === 'drums'); if (nd) nd.pattern = keep; }
   app.ui.selSet.clear();
+  if (!app.p.beats.some((b) => b.id === app.ui.beat)) app.ui.beat = null;
   app.engine?.applyTracks(app.p.tracks);
   app.transport?.invalidate();
   autosave(app.p);
   roll.dirty = true;
-  renderTracks(); renderSound(); renderPanels(); $('#bars').value = String(app.p.bars);
+  renderTracks(); renderSound(); renderPanels(); renderBars(); renderUndo();
 }
 function selectAll() {
   const tr = app.track;
@@ -1153,19 +1517,75 @@ function selectAll() {
   tr.notes.forEach((n) => app.ui.selSet.add(n));
   roll.dirty = true;
 }
-// Ctrl+D: copy the selected notes right after themselves.
-function duplicateSel() {
-  const tr = app.track, sel = [...app.ui.selSet].filter((n) => tr.notes?.includes(n));
-  if (!sel.length) return;
-  const a = Math.min(...sel.map((n) => n.s)), b = Math.max(...sel.map((n) => n.s + n.l));
-  const span = Math.ceil((b - a) / 4) * 4, total = app.p.bars * 16;
-  const copies = sel.map((n) => ({ ...n, s: n.s + span })).filter((n) => n.s < total).map((n) => ({ ...n, l: Math.min(n.l, total - n.s) }));
-  if (!copies.length) { toast('Şarkının sonuna gelindi'); return; }
+// Selected notes grouped by channel (the lines view can select across channels).
+function selByTrack() {
+  const sel = app.ui.selSet;
+  return app.p.tracks.filter((t) => t.kind === 'synth').map((t) => [t, t.notes.filter((n) => sel.has(n))]).filter(([, ns]) => ns.length);
+}
+// Put new notes into their channels, select them, and drop anything they land exactly on.
+function placeNotes(groups) {
+  const sel = app.ui.selSet;
   app.beginEdit();
-  tr.notes.push(...copies);
-  app.ui.selSet.clear();
-  copies.forEach((n) => app.ui.selSet.add(n));
+  sel.clear();
+  for (const [t, ns] of groups) {
+    t.notes.push(...ns);
+    ns.forEach((n) => sel.add(n));
+    t.notes = dedupeNotes(t.notes, sel);
+  }
   app.changed();
+}
+// Selected notes as a "part": start times relative to its first note.
+function partOf(groups) {
+  const all = groups.flatMap(([, ns]) => ns);
+  const a = Math.min(...all.map((n) => n.s));
+  return groups.flatMap(([t, ns]) => ns.map((n) => ({ t: t.id, s: n.s - a, l: n.l, p: n.p, v: n.v ?? 0.8 })));
+}
+// Lay a part down where the mouse is: same rhythm and lengths, its first note on the mouse's
+// step and row (moved by scale steps with "Gamda kal", so an octave down is exact and a
+// third down stays in key). With the mouse elsewhere it goes to `fallback` at its own pitch.
+// A part from one channel goes into the channel you're on.
+function placePart(part, fallback) {
+  const total = app.p.bars * 16, spot = roll.mouseSpot();
+  const at = spot ? spot.step : fallback;
+  if (at == null || at >= total) { toast('Şarkının sonuna sığmıyor'); return; }
+  const first = part.reduce((f, c) => (c.s < f.s || (c.s === f.s && c.p > f.p) ? c : f));
+  const { key, scale } = app.p;
+  let to = (p) => p;
+  if (spot && app.ui.mode !== 'free') {
+    const k = scaleDeg(spot.pitch, key, scale) - scaleDeg(first.p, key, scale);
+    to = (p) => shiftInScale(p, k, key, scale);
+  } else if (spot) to = (p) => p + spot.pitch - first.p;
+  const one = new Set(part.map((c) => c.t)).size === 1 && app.track.kind === 'synth';
+  const groups = new Map();
+  for (const c of part) {
+    const s = at + c.s, t = one ? app.track : app.p.tracks.find((x) => x.id === c.t);
+    if (s >= total || !t) continue;
+    if (!groups.has(t)) groups.set(t, []);
+    groups.get(t).push({ s, l: Math.min(c.l, total - s), p: Math.max(12, Math.min(115, to(c.p))), v: c.v });
+  }
+  if (!groups.size) { toast('Şarkının sonuna sığmıyor'); return; }
+  placeNotes([...groups]);
+}
+// Ctrl+D: copy the selected notes straight to the mouse (no Ctrl+C needed);
+// with the mouse off the notes, right after themselves.
+function duplicateSel() {
+  const groups = selByTrack();
+  if (!groups.length) return;
+  const all = groups.flatMap(([, ns]) => ns);
+  const a = Math.min(...all.map((n) => n.s)), b = Math.max(...all.map((n) => n.s + n.l));
+  placePart(partOf(groups), a + Math.ceil((b - a) / 4) * 4);
+}
+// Ctrl+C / Ctrl+V: Ctrl+V lays the copied part down where the mouse is (else at the start point).
+let clip = null;
+function copySel() {
+  const groups = selByTrack();
+  if (!groups.length) { toast('Önce nota seç (Ctrl+sürükle ya da Ctrl+tık)'); return; }
+  clip = partOf(groups);
+  toast(`${clip.length} nota kopyalandı · Ctrl+V: farenin olduğu yere yapıştır (ilk nota farenin satırına gelir)`);
+}
+function pasteClip() {
+  if (!clip) { toast('Önce notaları seç ve Ctrl+C ile kopyala'); return; }
+  placePart(clip, roll.cursor);
 }
 function runAction(a) {
   if (a === 'octUp') setOct(1);
@@ -1182,17 +1602,22 @@ function onKeyDown(e) {
     return;
   }
   if (e.ctrlKey || e.metaKey) {
-    const map = { KeyZ: () => undoRedo(e.shiftKey), KeyY: () => undoRedo(true), KeyS: saveProject, KeyO: openProject, KeyE: exportWav, KeyR: toggleRecord, KeyA: selectAll, KeyD: duplicateSel };
+    const map = { KeyZ: () => undoRedo(e.shiftKey), KeyY: () => undoRedo(true), KeyS: () => saveProject(e.shiftKey), KeyO: openProject, KeyE: exportWav, KeyR: toggleRecord, KeyA: selectAll, KeyD: duplicateSel, KeyC: copySel, KeyV: pasteClip };
     if (map[e.code]) { e.preventDefault(); if (!e.repeat) map[e.code](); }
     else if (['KeyP', 'KeyF', 'KeyG', 'KeyU'].includes(e.code)) e.preventDefault();
     return;
   }
   if (e.code === 'F5' || e.code === 'F3' || e.code === 'F7') { e.preventDefault(); return; }
   if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) togglePlay(); return; }
-  if (e.key === 'Escape') { closePop(); app.ui.selSet.clear(); roll.dirty = true; return; }
+  if (e.key === 'Escape') { closePop(); app.ui.selSet.clear(); if (app.ui.beat) selectBeat(null); roll.dirty = true; return; }
   if ((e.code === 'Delete' || e.code === 'Backspace') && app.ui.selSet.size) {
-    const tr = app.track, sel = app.ui.selSet;
-    if (tr.notes?.some((n) => sel.has(n))) { app.beginEdit(); tr.notes = tr.notes.filter((n) => !sel.has(n)); sel.clear(); app.changed(); }
+    const groups = selByTrack(), sel = app.ui.selSet;
+    if (groups.length) { app.beginEdit(); for (const [t] of groups) t.notes = t.notes.filter((n) => !sel.has(n)); sel.clear(); app.changed(); }
+    return;
+  }
+  if (e.code === 'Delete' && app.p.mode === 'song' && app.ui.beat) { // the selected beat clip
+    const b = app.p.beats.find((x) => x.id === app.ui.beat);
+    if (b) removeBeat(b);
     return;
   }
   const b = settings.keys[e.code];

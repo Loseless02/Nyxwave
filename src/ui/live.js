@@ -1,5 +1,6 @@
 import { SCALES, snapToScale, mod12, diatonic } from '../music/theory.js';
 import { DRUM_ROWS } from '../audio/drums.js';
+import { drumAt } from '../audio/transport.js';
 
 const DRUM_PCS = [0, 2, 4, 5, 7, 9]; // with the drum channel selected: C D E F G A -> drum rows
 
@@ -85,8 +86,11 @@ export class Live {
         if (len < -r.q / 2) len += r.b - r.a; // released after the loop wrapped
         let l = Math.max(r.q, Math.round(len / r.q) * r.q);
         l = Math.min(l, r.b - rec.start);
-        // history is pushed once per loop pass by the recorder, not per note
-        for (const m of rec.midis) rec.track.notes.push({ s: rec.start, l, p: m, v: rec.vel });
+        // history is pushed once per loop pass by the recorder, not per note.
+        // Playing the same note again on a later pass replaces it instead of stacking a hidden copy.
+        const t = rec.track;
+        t.notes = t.notes.filter((n) => !(n.s === rec.start && rec.midis.includes(n.p)));
+        for (const m of rec.midis) t.notes.push({ s: rec.start, l, p: m, v: rec.vel });
         app.changed();
       }
     }
@@ -101,10 +105,12 @@ export class Live {
     app.engine.drum(dr, row, app.engine.ctx.currentTime, vel);
     const pos = app.transport.position();
     const r = app.recInfo?.();
-    if (r && pos != null) {
-      const s = this.snap(pos, r) % 16;
-      if (!dr.pattern[row][s]) {
-        dr.pattern[row][s] = 1;
+    // in Şarkı mode the hit goes into the beat clip under the playhead (if there is one)
+    const hit = r && pos != null ? drumAt(app.p, this.snap(pos, r)) : null;
+    if (hit) {
+      const [pat, s] = hit;
+      if (!pat[row][s]) {
+        pat[row][s] = 1;
         app.changed();
         app.drumsChanged?.();
       }

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tauri::ipc::{InvokeBody, Request};
@@ -9,7 +10,8 @@ use tauri::window::Color;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
-const MAX_PROJECT_BYTES: u64 = 20 * 1024 * 1024;
+// Projects carry their vocal take and imported sounds, so they can be large.
+const MAX_PROJECT_BYTES: u64 = 400 * 1024 * 1024;
 const BG: Color = Color(7, 6, 13, 255);
 static POPOUT_ID: AtomicU32 = AtomicU32::new(0);
 
@@ -17,17 +19,61 @@ fn header<'a>(req: &'a Request<'_>, name: &str) -> Option<&'a str> {
     req.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
-/// Ask where to save, then write the raw request body there. Returns the chosen path.
+/// Header values are ASCII, so names and paths (Turkish letters, spaces) arrive percent-encoded.
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// "Kaydet" writes straight over the project file you opened or last saved. Only an existing,
+/// absolute .nyx file is accepted; anything else falls back to asking where to save.
+fn existing_project(request: &Request<'_>) -> Option<PathBuf> {
+    let path = PathBuf::from(percent_decode(header(request, "x-path")?)?);
+    let is_nyx = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("nyx"));
+    (is_nyx && path.is_absolute() && path.is_file()).then_some(path)
+}
+
+/// Write via a temp file and rename, so a failed write never leaves half a project behind.
+fn write_safely(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("nyx.tmp");
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+/// Save the raw request body. With `x-path` (a project already on disk) it is overwritten in
+/// place; otherwise a save dialog asks where. Returns the path written, or None if cancelled.
 #[tauri::command]
 async fn save_file(app: AppHandle, request: Request<'_>) -> Result<Option<String>, String> {
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("expected raw bytes".into());
     };
     let kind = header(&request, "x-kind").unwrap_or("wav");
-    let name: String = header(&request, "x-name")
-        .unwrap_or("nyxwave.wav")
+    if kind == "nyx" {
+        if let Some(path) = existing_project(&request) {
+            write_safely(&path, bytes)?;
+            return Ok(Some(path.display().to_string()));
+        }
+    }
+    let raw = header(&request, "x-name").unwrap_or("nyxwave.wav");
+    let name: String = percent_decode(raw)
+        .unwrap_or_else(|| raw.to_string())
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
         .collect();
     let (label, ext) = if kind == "nyx" { ("Nyxwave projesi", "nyx") } else { ("WAV ses", "wav") };
     let picked = app
@@ -39,13 +85,13 @@ async fn save_file(app: AppHandle, request: Request<'_>) -> Result<Option<String
     let Some(path) = picked.and_then(|p| p.into_path().ok()) else {
         return Ok(None);
     };
-    fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    if kind == "nyx" { write_safely(&path, bytes)? } else { fs::write(&path, bytes).map_err(|e| e.to_string())? }
     Ok(Some(path.display().to_string()))
 }
 
-/// Pick a project file and return its text.
+/// Pick a project file and return (path, text); the path lets "Kaydet" write back to it.
 #[tauri::command]
-async fn open_project(app: AppHandle) -> Result<Option<String>, String> {
+async fn open_project(app: AppHandle) -> Result<Option<(String, String)>, String> {
     let picked = app
         .dialog()
         .file()
@@ -58,7 +104,8 @@ async fn open_project(app: AppHandle) -> Result<Option<String>, String> {
     if meta.len() > MAX_PROJECT_BYTES {
         return Err("file too large".into());
     }
-    fs::read_to_string(&path).map(Some).map_err(|e| e.to_string())
+    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    Ok(Some((path.display().to_string(), text)))
 }
 
 fn main() {

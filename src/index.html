@@ -19,10 +19,20 @@
         <button id="recopt" class="ib" aria-label="Kayıt ayarları" title="Döngü uzunluğu, sayım, metronom, hizalama"><svg viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg></button>
       </div>
     </div>
+    <div class="histgrp">
+      <button id="undo" class="hb" title="Geri al (Ctrl+Z)" aria-label="Geri al (Ctrl+Z)"><svg viewBox="0 0 20 20"><path d="M7.5 4.5 3.5 8.5l4 4"/><path d="M4 8.5h8a4.5 4.5 0 0 1 0 9H9"/></svg></button>
+      <button id="redo" class="hb" title="İleri al (Ctrl+Y)" aria-label="İleri al (Ctrl+Y)"><svg viewBox="0 0 20 20"><path d="m12.5 4.5 4 4-4 4"/><path d="M16 8.5H8a4.5 4.5 0 0 0 0 9h3"/></svg></button>
+    </div>
     <div class="fields">
       <label class="field" title="Dakikadaki vuruş">Tempo <input id="bpm" type="number" min="50" max="200" step="1"></label>
       <label class="field">Ton <select id="key" aria-label="Ton"></select><select id="scale" aria-label="Gam"></select></label>
-      <select id="bars" aria-label="Şarkı uzunluğu"><option value="4">4 ölçü</option><option value="8">8 ölçü</option><option value="16">16 ölçü</option></select>
+      <select id="bars" aria-label="Uzunluk (ölçü)"></select>
+    </div>
+    <div class="grow" data-tauri-drag-region></div>
+    <div class="modes" id="modes" role="tablist" aria-label="Mod">
+      <button role="tab" data-m="loop" title="Döngü yap: her şey tekrar eder"><b>Melodi</b><small>döngü</small></button>
+      <button id="tosong" class="tosong" aria-label="Şarkıya ekle" title="Şarkıya ekle: bu döngü (notalar, akorlar, beat) şarkının sonuna eklenir"><svg viewBox="0 0 16 16"><path d="M2.5 8h9.5M8.5 4.5 12 8l-3.5 3.5"/></svg></button>
+      <button role="tab" data-m="song" title="Şarkıyı kur: notalar sırayla çalar, davul beat çubuklarından gelir"><b>Şarkı</b><small>sıralı</small></button>
     </div>
     <div class="grow" data-tauri-drag-region></div>
     <canvas id="meter" class="meter" width="120" height="16" aria-hidden="true"></canvas>
@@ -59,9 +69,10 @@
             <button data-v="piano" title="Hep piyano: notaları ve ritmi kutucuklarla izle">Piyano</button>
             <button data-v="lines" title="Hep çizgiler: synthwave görünümü, çizgileri sürükleyerek şekillendir">Çizgiler</button>
           </div>
+          <button id="loopbtn" class="chip sm" aria-pressed="false" aria-haspopup="menu">Döngü</button>
           <button id="follow" class="chip sm" aria-pressed="true" title="Çalarken ekran kayar">Takip</button>
           <button id="fit" class="chip sm" title="Tüm notaları ekrana sığdır">Sığdır</button>
-          <span class="help" tabindex="0" title="Boş yere tıkla: nota koy (basılı tutup sürükleyerek yerleştir)&#10;Notayı sürükle: taşı · sağ kenarından: uzat/kısalt&#10;Shift+sürükle: kopyala · Ctrl+sürükle: alan seç · Ctrl+tık: seçime ekle&#10;Sağ tık (veya sağ tıkla sürükle): sil · Delete: seçileni sil&#10;Ctrl+A: hepsini seç · Ctrl+D: seçileni arkasına çoğalt&#10;Akor satırı: akoru değiştir · Ölçü numarası: oradan çal&#10;Tekerlek: yukarı/aşağı · Shift+tekerlek: sağa/sola&#10;Ctrl+tekerlek: yatay, Alt+tekerlek: dikey yakınlaştır">?</span>
+          <span class="help" tabindex="0" title="Boş yere tıkla: nota koy (basılı tutup sürükleyerek yerleştir)&#10;Notayı sürükle: taşı · sağ kenarından: uzat/kısalt&#10;Ctrl+sürükle: alan seç · Ctrl+tık: seçime ekle/çıkar · seçiliyi sürükle: hepsi birlikte taşınır&#10;Shift+sürükle: kopyala · Ctrl+D: seçileni farenin olduğu yere çoğalt&#10;Ctrl+C / Ctrl+V: kopyala, farenin olduğu yere yapıştır (ilk nota farenin satırına gelir)&#10;Sağ tık (veya sağ tıkla sürükle): sil · Delete: seçileni sil · Esc: seçimi bırak · Ctrl+A: hepsini seç&#10;Ölçü cetveli: tıkla = başlangıç noktası, beyaz üçgeni (ya da çizgiyi) sürükle = taşı&#10;Cetvelde boş yeri sürükle: döngü aralığı · kenarlarını sürükle · sağ tık: tekrarla menüsü&#10;Alt basılıyken: vuruş yerine 1/16 adım · Akor satırı: akoru değiştir&#10;Şarkı modu, BEAT şeridi: tıkla = Davul panelinde düzenle · sürükle = taşı · ucundan çek = tekrarlayarak uzat · sağ tık = ekle/çoğalt/sil&#10;Tekerlek: yukarı/aşağı · Shift+tekerlek: sağa/sola&#10;Ctrl+tekerlek: yatay (tüm şarkıyı görecek kadar), Alt+tekerlek: dikey yakınlaştır">?</span>
         </div>
       </div>
       <div class="rollwrap">

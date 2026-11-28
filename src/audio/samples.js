@@ -70,5 +70,21 @@ export async function removeSample(id) {
   library.delete(id);
 }
 
+// Original file bytes of a sound (for packing it into a project file).
+export async function getBytes(id) {
+  try { return (await tx('readonly', (s) => s.get(id)))?.bytes ?? null; } catch { return null; }
+}
+
+// A sound that came inside a project file: keep its id so the project's references still work.
+export async function addSample({ id, name, bytes }) {
+  if (library.has(id)) return true;
+  try {
+    const buf = await decode(bytes);
+    await tx('readwrite', (s) => s.put({ id, name, bytes, added: Date.now() }));
+    library.set(id, { id, name, buf });
+    return true;
+  } catch { return false; }
+}
+
 export const getBuffer = (id) => library.get(id)?.buf ?? null;
 export const sampleName = (id) => library.get(id)?.name ?? 'eksik ses';

@@ -57,7 +57,7 @@ input[type="number"] { width: 58px; }
 
 /* ---------- top bar ---------- */
 .top {
-  display: flex; align-items: center; gap: 16px;
+  display: flex; align-items: center; gap: 9px;
   padding-left: 14px;
   background: #0a0812;
   border-bottom: 1px solid var(--line);
@@ -76,7 +76,7 @@ input[type="number"] { width: 58px; }
 .play svg { width: 14px; height: 14px; fill: #120a1a; }
 .fields { display: flex; align-items: center; gap: 12px; }
 .field { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
-.meter { width: 90px; height: 6px; border-radius: 3px; background: #14111d; }
+.meter { width: 64px; height: 6px; border-radius: 3px; background: #14111d; }
 .ghost, .primary {
   height: 30px; padding: 0 12px; border-radius: 8px;
   border: 1px solid var(--line-2);
@@ -107,6 +107,37 @@ input[type="number"] { width: 58px; }
 .chip[aria-pressed="true"] { color: var(--text); background: rgba(255, 79, 176, 0.12); border-color: rgba(255, 79, 176, 0.45); }
 .chip .dot { width: 8px; height: 8px; border-radius: 50%; background: #6b2832; }
 .recgrp { display: flex; align-items: center; gap: 2px; }
+
+/* undo / redo: always visible, clearly buttons */
+.histgrp { display: flex; gap: 4px; }
+.hb {
+  display: grid; place-items: center;
+  width: 36px; height: 32px; border-radius: 8px;
+  background: var(--raise); border: 1px solid var(--line-2); color: var(--text);
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+.hb svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.hb:hover:not(:disabled) { background: #241f38; border-color: rgba(255, 255, 255, 0.24); }
+.hb:disabled { opacity: 0.38; }
+
+/* Melodi / Şarkı: the two big modes */
+.modes { display: flex; padding: 3px; gap: 3px; border-radius: 12px; background: #120f1d; border: 1px solid var(--line-2); }
+.modes button {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  min-width: 76px; height: 38px; padding: 0 12px; border-radius: 9px; color: var(--muted);
+  transition: background 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+}
+.modes b { font: 600 15px/1.1 var(--display); letter-spacing: 0.02em; }
+.modes small { font-size: 10px; line-height: 1.1; opacity: 0.8; }
+.modes button:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
+.modes button[aria-selected="true"] { color: #1a0612; background: linear-gradient(135deg, var(--pink), var(--gold)); box-shadow: 0 0 16px rgba(255, 79, 176, 0.35); }
+.modes button[data-m="song"][aria-selected="true"] { background: linear-gradient(135deg, var(--violet), var(--cyan)); box-shadow: 0 0 16px rgba(63, 224, 232, 0.3); color: #07121a; }
+/* Melodi → Şarkı: send the loop to the end of the song */
+.modes .tosong { min-width: 0; width: 34px; padding: 0; border-radius: 9px; color: #d9ceff; border: 1px solid rgba(169, 139, 255, 0.45); background: rgba(169, 139, 255, 0.08); }
+.modes .tosong:hover { color: #fff; background: rgba(169, 139, 255, 0.22); border-color: var(--violet); box-shadow: 0 0 12px rgba(169, 139, 255, 0.35); }
+.tosong svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.modes .tosong[hidden] { display: none; }
+#loopbtn[aria-pressed="true"] { background: rgba(63, 224, 232, 0.14); border-color: rgba(63, 224, 232, 0.55); color: #fff; }
 #rec .dot { background: #a3303f; }
 #rec[aria-pressed="true"] { background: rgba(255, 77, 94, 0.18); border-color: var(--rec); color: #fff; }
 #rec[aria-pressed="true"] .dot { background: var(--rec); box-shadow: 0 0 8px var(--rec); animation: pulse 1s infinite; }
@@ -174,6 +205,7 @@ body.popout .grip { display: none; }
 .trk:hover .ms, .trk[aria-selected="true"] .ms, .trk .ms:has([aria-pressed="true"]) { opacity: 1; }
 .trk .ms button { width: 22px; height: 20px; border-radius: 5px; font-size: 10px; font-weight: 700; color: var(--dim); border: 1px solid var(--line-2); }
 .trk .ms button:hover { color: var(--text); }
+.trk .ms button.more { font-size: 14px; line-height: 1; letter-spacing: -1px; }
 .trk .ms button.m[aria-pressed="true"] { background: #3a3350; color: #fff; }
 .trk .ms button.s[aria-pressed="true"] { background: var(--gold); color: #1d1204; border-color: transparent; }
 .trk.muted .nm, .trk.muted .sub { opacity: 0.4; }

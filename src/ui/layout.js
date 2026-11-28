@@ -10,7 +10,10 @@ const ICON = {
 };
 
 export class Layout {
-  constructor({ settings, panels, save, onPopupDoc, onResize, onBlocked }) {
+  constructor({ settings, panels, save, onPopupDoc, onResize, onBlocked, onMoved }) {
+    // onMoved(id): a panel changed windows. Canvases die with the window they were drawn in,
+    // so the app rebuilds that panel's canvas afterwards.
+    this.onMoved = onMoved;
     this.s = settings;
     this.onBlocked = onBlocked;
     this.L = settings.layout;
@@ -199,6 +202,7 @@ export class Layout {
       d.head.append(link);
       d.body.append(sec);
       this.onPopupDoc?.(d, w);
+      this.onMoved?.(id);
     };
     mount();
     sec.classList.add('popped');
@@ -230,6 +234,7 @@ export class Layout {
     this.docks[side].insertBefore(sec, next || null);
     if (!p.w.closed) p.w.close();
     this.applySizes();
+    this.onMoved?.(id);
   }
 
   reset(def) {

@@ -97,7 +97,8 @@ export function autoFill(project, style, onlyBar = null) {
       arp.notes.push({ s: s0 + i, l: stepLen, p: seq[k % seq.length], v: i % 4 === 0 ? 0.75 : 0.55 });
     }
   }
-  if (onlyBar == null) setDrumStyle(drums, style);
+  // the drum grid is Melodi's beat; in Şarkı mode the drums are beat clips, left as they are
+  if (onlyBar == null && project.mode !== 'song') setDrumStyle(drums, style);
 }
 
 export function setDrumStyle(drums, style) {

@@ -34,6 +34,21 @@ export function snapToScale(m, key, scale) {
   return m;
 }
 
+// Absolute scale degree of a pitch (snapped into the scale first).
+export function scaleDeg(m, key, scale) {
+  const st = SCALES[scale].steps, rel = snapToScale(m, key, scale) - key;
+  return Math.floor(rel / 12) * st.length + st.indexOf(mod12(rel));
+}
+
+// Move a pitch by k scale steps, so a moved chord or melody stays in key.
+// A pitch outside the scale keeps its offset from its nearest scale note.
+export function shiftInScale(m, k, key, scale) {
+  const st = SCALES[scale].steps, n = st.length;
+  const off = m - snapToScale(m, key, scale);
+  const d = scaleDeg(m, key, scale) + k;
+  return key + 12 * Math.floor(d / n) + st[((d % n) + n) % n] + off;
+}
+
 // Degree (any integer) -> midi, starting from octave `oct` of the key root.
 export function scaleNote(key, scale, degree, oct) {
   const st = SCALES[scale].steps, n = st.length;
