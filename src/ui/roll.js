@@ -53,6 +53,7 @@ export class Roll {
     canvas.addEventListener('pointerleave', () => { this.hover = null; this.lineHover = null; this.dirty = true; });
     canvas.addEventListener('wheel', (e) => this.wheel(e), { passive: false });
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); }); // no autoscroll circle
   }
 
   resize() {
@@ -73,6 +74,7 @@ export class Roll {
   get cursor() { return Math.min(this.app.ui.cursor || 0, this.app.p.bars * 16 - 1); }
   markX() { return this.X(this.pos ?? this.cursor); }
   nearMark(x) { return Math.abs(x - this.markX()) <= 6; }
+  nearEnd(x) { return Math.abs(x - this.X(this.app.p.bars * 16)) <= 6; }
   // Ruler positions snap to beats; hold Alt for single steps.
   snapStep(x, fine) {
     const q = fine ? 1 : 4;
@@ -99,6 +101,12 @@ export class Roll {
     this.x0t = Math.max(0, Math.min(v, this.app.p.bars * 16 - 2));
     if (now || !this.flowing) this.x0 = this.x0t;
     this.dirty = true;
+  }
+  // Scroll just enough that steps a..b are on screen (left edge first if they don't all fit).
+  reveal(a, b) {
+    const span = (this.w - GUT - 16) / this.pps;
+    if (a < this.x0t) this.setX0(a - 4);
+    else if (b > this.x0t + span) this.setX0(Math.min(a - 4, b - span + 4));
   }
 
   noteRange(onlyTrack) {
@@ -226,6 +234,13 @@ export class Roll {
     const app = this.app, tr = app.track;
     try { this.cv.setPointerCapture(e.pointerId); } catch { /* synthetic / already released */ }
     this.syncHdr();
+    if (e.button === 1) { // hold the middle button and drag: move the view any way, in both views
+      e.preventDefault();
+      const v = this.flowing ? this.linesView() : this.edit;
+      this.drag = { type: 'mpan', sx: x, sy: y, ox: this.x0t, ot: v.top };
+      this.cv.style.cursor = 'grabbing';
+      return;
+    }
     if (y < HDR) {
       if (x < GUT) return;
       if (y < RULER) { this.rulerDown(e, x, y); return; }
@@ -242,7 +257,10 @@ export class Roll {
       return;
     }
     if (this.flowing) { this.linesDown(e, x, y); return; }
-    const hit = this.noteAt(x, y);
+    let hit = this.noteAt(x, y);
+    // 2+ notes selected: grab anywhere inside their box (between the notes too) to move them all
+    const box = !hit && e.button === 0 && !e.ctrlKey && tr.kind === 'synth' && this.inSelBox(x, y);
+    if (box) hit = { n: this.selAnchor(), edge: false };
     if (e.button === 0 && !hit && !e.ctrlKey && !e.shiftKey && this.nearMark(x)) { this.startCursorDrag(); return; }
     if (tr.kind === 'voice') {
       if (app.voice.take) this.drag = { type: 'take', sx: x, orig: tr.startBar, began: false };
@@ -252,7 +270,7 @@ export class Roll {
     const total = app.p.bars * 16;
 
     if (e.button === 2) { // right button: delete what you touch
-      this.drag = { type: 'erase', began: false };
+      this.drag = { type: 'erase', began: false, empty: !hit };
       if (hit) this.erase(hit.n);
       return;
     }
@@ -263,8 +281,10 @@ export class Roll {
         return;
       }
       if (!this.sel.has(hit.n)) { this.sel.clear(); this.sel.add(hit.n); }
-      app.ui.drawLen = hit.n.l; // like FL: the last touched note sets the length for new ones
-      app.toolsChanged?.();
+      if (!box) {
+        app.ui.drawLen = hit.n.l; // like FL: the last touched note sets the length for new ones
+        app.toolsChanged?.();
+      }
       let began = false;
       if (e.shiftKey && !hit.edge) { // shift-drag = copy
         app.beginEdit();
@@ -277,7 +297,7 @@ export class Roll {
         copies.forEach((c) => this.sel.add(c));
       }
       this.drag = {
-        type: hit.edge ? 'resize' : 'move', anchor: hit.n, sx: x, sy: y, began,
+        type: hit.edge ? 'resize' : 'move', anchor: hit.n, sx: x, sy: y, began, box,
         orig: [...this.sel].map((n) => ({ n, s: n.s, p: n.p, l: n.l })),
       };
       if (!hit.edge) app.preview(hit.n.p);
@@ -306,11 +326,13 @@ export class Roll {
   // drag a loop edge: resize it · right click: loop menu
   rulerDown(e, x, y) {
     const app = this.app, L = app.p.loop;
-    if (e.button === 2) { app.openLoopMenu?.(e.clientX, e.clientY); return; }
+    if (e.button === 2) { app.openLoopMenu?.(e.clientX, e.clientY, Math.max(1, Math.floor(this.stepAt(x) / 16) + 1)); return; }
     if (e.button !== 0) return;
     const edge = L && (Math.abs(x - this.X(L.a)) <= 6 ? 'a' : Math.abs(x - this.X(L.b)) <= 6 ? 'b' : null);
-    // the marker's triangle sits low in the strip; loop edges win near the top
-    if (this.nearMark(x) && !(edge && y < 11)) { this.startCursorDrag(); this.moveCursor(x, e.altKey); return; }
+    const end = this.nearEnd(x);
+    // the marker's triangle sits low in the strip; loop edges and the end win near the top
+    if (this.nearMark(x) && !((edge || end) && y < 11)) { this.startCursorDrag(); this.moveCursor(x, e.altKey); return; }
+    if (end) { this.drag = { type: 'barsEnd', edited: false }; this.cv.style.cursor = 'ew-resize'; return; }
     if (edge) { this.drag = { type: 'loopEdge', edge }; this.cv.style.cursor = 'ew-resize'; return; }
     this.drag = { type: 'ruler', sx: x, s0: this.snapStep(x, e.altKey), moved: false };
   }
@@ -329,6 +351,12 @@ export class Roll {
   rulerMove(e, x) {
     const d = this.drag, app = this.app, total = app.p.bars * 16, q = e.altKey ? 1 : 4;
     if (d.type === 'cursor') { this.moveCursor(x, e.altKey); return; }
+    if (d.type === 'barsEnd') { // drag the end of the song (or loop) to any bar
+      const nb = Math.max(1, Math.min(MAX_BARS, Math.round(this.stepAt(x) / 16)));
+      if (nb !== app.p.bars) { app.setBars?.(nb, !d.edited); d.edited = true; }
+      this.dirty = true;
+      return;
+    }
     const L = app.p.loop;
     if (d.type === 'loopEdge') {
       const v = this.snapStep(x, e.altKey);
@@ -424,6 +452,13 @@ export class Roll {
     const hit = e.button === 0 ? this.lineHit(x, y) : null;
     if (!hit) {
       if (e.button === 0 && e.ctrlKey) { this.drag = { type: 'band', sx: x, sy: y, x, y, base: new Set(this.sel) }; return; }
+      if (e.button === 0 && this.inSelBox(x, y)) { // inside the selection's box: move them all
+        const a = this.selAnchor();
+        this.drag = { type: 'move', anchor: a, sx: x, sy: y, began: false, box: true, orig: [...this.sel].map((n) => ({ n, s: n.s, p: n.p, l: n.l })) };
+        app.preview(a.p);
+        this.dirty = true;
+        return;
+      }
       if (e.button === 0 && this.nearMark(x)) { this.startCursorDrag(); return; }
       this.drag = { type: 'pan', sx: x, sy: y, ox: this.x0t, ot: this.linesView().top, moved: false };
       this.cv.style.cursor = 'grabbing';
@@ -514,6 +549,14 @@ export class Roll {
     this.hover = { x, y };
     const d = this.drag, app = this.app;
     this.syncHdr();
+    if (d?.type === 'mpan') {
+      const v = this.flowing ? this.linesView() : this.edit;
+      this.setX0(d.ox - (x - d.sx) / this.pps, true);
+      v.top = Math.max(30, Math.min(127, d.ot + (y - d.sy) / v.row));
+      this.top = v.top;
+      this.dirty = true;
+      return;
+    }
     if (!d) {
       let cur = 'default';
       this.lineHover = null;
@@ -523,21 +566,22 @@ export class Roll {
       } else if (y < HDR) {
         const L = app.p.loop;
         const onEdge = L && (Math.abs(x - this.X(L.a)) <= 6 || Math.abs(x - this.X(L.b)) <= 6);
-        cur = x <= GUT ? 'default' : y < RULER && (this.nearMark(x) || onEdge) ? 'ew-resize' : 'pointer';
+        cur = x <= GUT ? 'default' : y < RULER && (this.nearMark(x) || onEdge || this.nearEnd(x)) ? 'ew-resize' : 'pointer';
       } else if (x < GUT) cur = 'pointer';
       else if (this.flowing) {
         const hit = this.lineHit(x, y);
         this.lineHover = hit;
-        cur = !hit ? (this.nearMark(x) ? 'ew-resize' : 'grab') : hit.kind === 'pitch' ? (this.sel.has(hit.n) && this.sel.size > 1 ? 'move' : 'ns-resize') : 'ew-resize';
+        cur = !hit ? (this.inSelBox(x, y) ? 'move' : this.nearMark(x) ? 'ew-resize' : 'grab') : hit.kind === 'pitch' ? (this.sel.has(hit.n) && this.sel.size > 1 ? 'move' : 'ns-resize') : 'ew-resize';
       } else {
         const hit = this.noteAt(x, y);
-        cur = hit ? (hit.edge ? 'ew-resize' : 'grab') : this.nearMark(x) ? 'ew-resize' : app.track.kind === 'synth' ? 'crosshair' : 'default';
+        cur = hit ? (hit.edge ? 'ew-resize' : 'grab') : app.track.kind === 'synth' && this.inSelBox(x, y) ? 'move'
+          : this.nearMark(x) ? 'ew-resize' : app.track.kind === 'synth' ? 'crosshair' : 'default';
       }
       this.cv.style.cursor = cur;
       this.dirty = true;
       return;
     }
-    if (['cursor', 'loopEdge', 'ruler'].includes(d.type)) { this.rulerMove(e, x); return; }
+    if (['cursor', 'loopEdge', 'ruler', 'barsEnd'].includes(d.type)) { this.rulerMove(e, x); return; }
     if (d.type === 'beatMove' || d.type === 'beatSize') { this.beatDrag(x); return; }
     if (d.type === 'gutter') {
       const p = this.pitchAt(y);
@@ -597,10 +641,13 @@ export class Roll {
     this.drag = null;
     const app = this.app;
     if (d?.type === 'gutter') app.live.off(d.p, 'mouse');
+    if (d?.type === 'mpan') this.cv.style.cursor = 'default';
     if (d?.type === 'pan') {
       this.cv.style.cursor = 'grab';
       if (!d.moved) this.sel.clear(); // a plain click on empty space drops the selection
     }
+    if (d?.box && !d.began) this.sel.clear(); // a click inside the box without moving: let go of it
+    if (d?.type === 'erase' && d.empty && !d.began) this.sel.clear(); // right click on empty space: deselect
     if (d?.type === 'ruler' && !d.moved) this.app.ui.cursor = Math.min(d.s0, app.p.bars * 16 - 1);
     if ((d?.type === 'ruler' && !d.moved) || d?.type === 'cursor') {
       if (app.transport?.playing) app.seek(this.cursor);
@@ -608,6 +655,38 @@ export class Roll {
     if (d?.began) this.dedupe();
     try { this.cv.releasePointerCapture(e.pointerId); } catch { /* */ }
     this.dirty = true;
+  }
+
+  // The box around 2+ selected notes, in screen pixels (lines view: around the lines).
+  selBox() {
+    if (this.sel.size < 2) return null;
+    let s0 = Infinity, s1 = -Infinity, p0 = 127, p1 = 0;
+    for (const n of this.sel) {
+      const q = this.flowing ? this.D(n) : n;
+      s0 = Math.min(s0, q.s); s1 = Math.max(s1, q.s + q.l); p0 = Math.min(p0, q.p); p1 = Math.max(p1, q.p);
+    }
+    const [y0, y1] = this.flowing ? [this.yOf(p1) - 9, this.yOf(p0) + 9] : [this.Y(p1), this.Y(p0) + this.row];
+    return { x0: Math.max(GUT, this.X(s0) - 4), x1: this.X(s1) + 4, y0: Math.max(HDR, y0 - 4), y1: y1 + 4 };
+  }
+  inSelBox(x, y) {
+    const b = this.selBox();
+    return !!b && x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1;
+  }
+  // The note a box grab moves by (its pitch sets the scale steps): the highest one.
+  selAnchor() {
+    let a = null;
+    for (const n of this.sel) if (!a || n.p > a.p || (n.p === a.p && n.s < a.s)) a = n;
+    return a;
+  }
+  drawSelBox() {
+    const b = this.drag?.type === 'band' ? null : this.selBox();
+    if (!b) return;
+    const g = this.g, grab = this.drag?.box || (this.hover && !this.drag && this.inSelBox(this.hover.x, this.hover.y));
+    g.fillStyle = `rgba(255,79,176,${grab ? 0.08 : 0.04})`;
+    g.fillRect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+    g.strokeStyle = `rgba(255,79,176,${grab ? 0.7 : 0.4})`; g.lineWidth = 1; g.setLineDash([4, 4]);
+    g.strokeRect(b.x0 + 0.5, b.y0 + 0.5, b.x1 - b.x0 - 1, b.y1 - b.y0 - 1);
+    g.setLineDash([]);
   }
 
   // Selection rectangle: live, added to what was selected before (Ctrl).
@@ -754,6 +833,7 @@ export class Roll {
       }
     }
     this.drawPastEnd();
+    this.drawSelBox();
     this.drawBand();
     this.drawLoopArea();
     this.drawCursorLine();
@@ -949,6 +1029,7 @@ export class Roll {
     }
     if (I > 0) this.amb.drawSparks(g);
     if (active.kind === 'voice') this.drawTake(active);
+    this.drawSelBox();
     this.drawBand();
     this.drawCursorLine();
     if (this.sel.size > 1) this.drawSelInfo();
@@ -1116,6 +1197,20 @@ export class Roll {
       }
       g.restore();
     }
+    // the end: drag its flag in the ruler to end the song (or loop) on any bar
+    const xe = this.X(total);
+    if (xe >= GUT && xe <= this.w + 1) {
+      const hot = this.drag?.type === 'barsEnd' || (hv && !this.drag && hv.y < RULER && this.nearEnd(hv.x));
+      g.fillStyle = hot ? '#ffb04f' : 'rgba(255,176,79,0.7)';
+      g.fillRect(Math.round(xe) - 1, 0, 2, HDR);
+      g.beginPath(); g.moveTo(xe, 1); g.lineTo(xe + 9, 5.5); g.lineTo(xe, 10); g.fill();
+      if (hot) {
+        g.font = `600 10px ${FONT}`;
+        const t = `son: ${p.bars}. ölçü`, tw = g.measureText(t).width;
+        g.fillStyle = 'rgba(9,8,15,0.9)'; g.fillRect(xe - tw - 12, 2, tw + 8, 16);
+        g.fillStyle = '#ffb04f'; g.fillText(t, xe - tw - 8, 14);
+      }
+    }
     if (this.song) this.drawBeats();
     g.fillStyle = '#09080f';
     g.fillRect(0, 0, GUT, HDR);
@@ -1240,7 +1335,7 @@ export class Roll {
     if (n < 2 || this.drag) return;
     const g = this.g;
     g.font = `500 11px ${FONT}`;
-    const txt = `${n} nota seçili · sürükle: hepsini taşı · Ctrl+D: farenin olduğu yere çoğalt · Delete: sil · Esc: bırak`;
+    const txt = `${n} nota seçili · kutunun içinden sürükle: taşı · oklar: kaydır (Ctrl: akor/oktav) · Esc ya da boşa sağ tık: bırak`;
     const w = g.measureText(txt).width + 16;
     g.fillStyle = 'rgba(9,8,15,0.85)';
     roundRect(g, GUT + 8, this.h - 28, w, 20, 6); g.fill();

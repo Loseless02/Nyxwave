@@ -70,6 +70,10 @@ async fn save_file(app: AppHandle, request: Request<'_>) -> Result<Option<String
             write_safely(&path, bytes)?;
             return Ok(Some(path.display().to_string()));
         }
+        // auto-save: only ever writes over the existing file, never asks where
+        if header(&request, "x-auto").is_some() {
+            return Ok(None);
+        }
     }
     let raw = header(&request, "x-name").unwrap_or("nyxwave.wav");
     let name: String = percent_decode(raw)

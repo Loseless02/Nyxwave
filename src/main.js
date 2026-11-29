@@ -241,8 +241,9 @@ function renderHeader() {
 }
 // Song length. A beat pulled past the end grows the song to any length, so that one shows too.
 function renderBars() {
-  const n = app.p.bars, list = [...new Set([...BAR_CHOICES, n])].sort((a, b) => a - b);
-  $('#bars').replaceChildren(...list.map((v) => h('option', { value: v, selected: v === n }, `${v} ölçü`)));
+  const n = app.p.bars, list = [...new Set([...BAR_CHOICES, n])].sort((a, b) => a - b), fit = contentBars();
+  $('#bars').replaceChildren(...list.map((v) => h('option', { value: v, selected: v === n }, `${v} ölçü`)),
+    ...(fit && fit !== n ? [h('option', { value: 'fit' }, `Bittiği yerde bitir (${fit} ölçü)`)] : []));
   $('#bars').title = app.p.mode === 'song' ? 'Şarkının uzunluğu (en çok 64 ölçü)' : 'Döngünün uzunluğu: Melodi modunda bu kadar ölçü tekrar eder';
 }
 
@@ -443,16 +444,28 @@ function afterKeyChange() {
 }
 // The length only decides how much plays. Notes and chords past the end are kept (shown dimmed)
 // and come back when the song gets longer again; nothing is ever cut or copied.
-$('#bars').onchange = (e) => {
-  const nb = +e.target.value, p = app.p;
+function setBars(nb, undo = true) {
+  const p = app.p;
+  nb = Math.max(1, Math.min(MAX_BARS, nb));
   if (nb === p.bars) return;
-  app.beginEdit();
+  if (undo) app.beginEdit();
   while (p.chords.length < nb) p.chords.push(null);
   p.bars = nb;
   app.changed();
   renderBars();
   renderMic();
-};
+}
+app.setBars = setBars;
+// The bar where the notes (and, in Şarkı, the beat clips) run out.
+function contentBars() {
+  let end = 0;
+  for (const t of app.p.tracks) if (t.kind === 'synth') for (const n of t.notes) end = Math.max(end, n.s + n.l);
+  if (app.p.mode === 'song') for (const b of app.p.beats) end = Math.max(end, b.s + b.n);
+  return Math.min(MAX_BARS, Math.ceil(end / 16));
+}
+$('#bars').onchange = (e) => setBars(e.target.value === 'fit' ? contentBars() : +e.target.value);
+$('#bars').addEventListener('pointerdown', renderBars); // "Bittiği yerde bitir" follows the notes
+$('#bars').addEventListener('focus', renderBars);
 
 $('#filebtn').onclick = (e) => {
   const r = e.currentTarget.getBoundingClientRect();
@@ -674,8 +687,13 @@ function renderMaster() {
     knob({ label: 'Ses', value: m.vol, def: 0.8, onInput: set('vol') }).el,
     knob({ label: 'Pump', value: m.pump, def: 0.35, title: 'Kick vurdukça diğer sesler nefes alır', onInput: set('pump') }).el,
     knob({ label: 'Sıcaklık', value: m.warmth, def: 0.3, title: 'Kaset doygunluğu', onInput: set('warmth') }).el,
-    knob({ label: 'Hız', value: m.slow, min: 0.7, max: 1, def: 1, color: '#3fe0e8', fmt: (v) => Math.round(v * 100) + '%', title: 'Slowed + reverb: tempo ve perde birlikte düşer', onInput: set('slow') }).el));
+    knob({ label: 'Hız', value: speedToKnob(m.slow), min: -1, max: 1, def: 0, color: '#3fe0e8', fmt: (u) => Math.round(knobToSpeed(u) * 100) + '%',
+      title: 'Sola: yavaşlat + yankı (slowed, %70e kadar) · sağa: hızlandır (sped up, %200e kadar). Tempo ve perde birlikte değişir. Çift tık: %100',
+      onInput: (u) => set('slow')(knobToSpeed(u)) }).el));
 }
+// The Hız knob has 100% in the middle: left slows down to 70%, right speeds up to 200%.
+function knobToSpeed(u) { return Math.round((u < 0 ? 1 + u * 0.3 : 1 + u) * 100) / 100; }
+function speedToKnob(s) { return s < 1 ? (s - 1) / 0.3 : s - 1; }
 
 // ---------------------------------------------------------------- roll tools / view
 function renderTools() {
@@ -875,11 +893,13 @@ function toggleLoop() {
   } else app.p.loop.on = !app.p.loop.on;
   app.loopChanged();
 }
-function openLoopMenu(x, y) {
+function openLoopMenu(x, y, bar) {
   const L = app.p.loop, tr = app.track;
-  if (!L) { openMenu(x, y, [['Döngü oluştur (2 ölçü)', toggleLoop]]); return; }
+  const end = bar && bar !== app.p.bars ? [[`${app.p.mode === 'song' ? 'Şarkı' : 'Döngü'} ${bar}. ölçünün sonunda bitsin`, () => setBars(bar)]] : [];
+  if (!L) { openMenu(x, y, [...end, ['Döngü oluştur (2 ölçü)', toggleLoop]]); return; }
   const lb = loopLabel(L);
   openMenu(x, y, [
+    ...end,
     [L.on ? 'Döngüyü kapat' : 'Döngüyü aç', toggleLoop],
     ...(tr.kind === 'synth' ? [[`${tr.name}: ${lb} şarkı sonuna kadar tekrarlasın`, () => repeatLoop([tr])]] : []),
     [`Tüm kanallar: ${lb} sonuna kadar tekrarlasın`, () => repeatLoop(app.p.tracks.filter((t) => t.kind === 'synth'))],
@@ -1480,24 +1500,54 @@ function setProjectFile(path) {
 const baseName = (path) => path.split(/[\\/]/).pop();
 app.projectName = () => (projectFile ? baseName(projectFile).replace(/\.nyx$/i, '') : null);
 
+async function packProject() {
+  const files = { ui: { active: app.ui.active, cursor: app.ui.cursor || 0 }, samples: [] };
+  for (const id of usedSamples(app.p)) {
+    const bytes = await getBytes(id);
+    if (bytes) files.samples.push({ id, name: sampleName(id), data: toB64(bytes) });
+  }
+  const take = app.voice?.take;
+  if (take) files.take = { rate: take.rate, wav: toB64(encodeWav(take.buf)) };
+  return { bytes: new TextEncoder().encode(JSON.stringify({ ...app.p, files })), files, take };
+}
+// Auto-save: once a project has a file (saved or opened), changes are written back to that
+// same file every couple of minutes, never while playing or recording. It never asks where:
+// if the file is gone, nothing happens until you save again.
+let savedSnap = null, autoBusy = false, lastAuto = Date.now();
+const projSnap = () => JSON.stringify(app.p) + (app.voice?.take ? '|take' + app.voice.take.buf.length : '');
+function markSaved(snap) { // snap: the state that went into the file
+  savedSnap = snap;
+  const el = $('#saved'), t = new Date();
+  el.hidden = false;
+  el.lastChild.textContent = `kaydedildi ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+}
+async function autoSaveFile() {
+  if (!TAURI?.core || !projectFile || autoBusy || Date.now() - lastAuto < 120000) return;
+  if (app.transport?.playing || app.rec?.on || app.voice?.recording) return;
+  const snap = projSnap();
+  if (snap === savedSnap) return;
+  autoBusy = true;
+  try {
+    const { bytes } = await packProject();
+    const headers = { 'x-kind': 'nyx', 'x-name': encodeURIComponent(baseName(projectFile)), 'x-path': encodeURIComponent(projectFile), 'x-auto': '1' };
+    if (await TAURI.core.invoke('save_file', bytes, { headers })) markSaved(snap);
+  } catch (err) { console.error(err); } finally { autoBusy = false; lastAuto = Date.now(); }
+}
+savedSnap = projSnap();
+setInterval(autoSaveFile, 15000);
 async function saveProject(as = false) {
   toast('Proje hazırlanıyor…');
+  while (autoBusy) await new Promise((r) => setTimeout(r, 50)); // never two writes to the same file at once
+  autoBusy = true;
   try {
-    const files = { ui: { active: app.ui.active, cursor: app.ui.cursor || 0 }, samples: [] };
-    for (const id of usedSamples(app.p)) {
-      const bytes = await getBytes(id);
-      if (bytes) files.samples.push({ id, name: sampleName(id), data: toB64(bytes) });
-    }
-    const take = app.voice?.take;
-    if (take) files.take = { rate: take.rate, wav: toB64(encodeWav(take.buf)) };
-    const bytes = new TextEncoder().encode(JSON.stringify({ ...app.p, files }));
+    const snap = projSnap(), { bytes, files, take } = await packProject();
     const target = !as && TAURI?.core ? projectFile : null;
     const path = await saveBytes(bytes, 'nyx', projectFile ? baseName(projectFile) : 'sarki.nyx', target);
     if (!path) return;
-    if (TAURI?.core) setProjectFile(path);
+    if (TAURI?.core) { setProjectFile(path); markSaved(snap); }
     const extra = [take && 'vokal kaydı', files.samples.length && `${files.samples.length} yüklenen ses`].filter(Boolean);
     toast(`Kaydedildi: ${baseName(path)}${extra.length ? ' (' + extra.join(', ') + ' dahil)' : ''}`);
-  } catch (err) { console.error(err); toast('Kaydedilemedi'); }
+  } catch (err) { console.error(err); toast('Kaydedilemedi'); } finally { autoBusy = false; }
 }
 async function openProject() {
   let text = null, path = null;
@@ -1535,7 +1585,7 @@ async function openProject() {
     applyAll();
     if (files.samples?.length) afterLibraryChange();
     roll.fitAll();
-    if (path) setProjectFile(path);
+    if (path) { setProjectFile(path); savedSnap = projSnap(); }
     const nm = path ? baseName(path) + ' açıldı' : 'Proje açıldı';
     toast(missing ? `${nm}, ama ${missing} ses okunamadı` : `${nm}: kaldığın yerden devam et · Ctrl+S aynı dosyaya kaydeder`);
   } catch (err) { console.error(err); toast('Bu dosya açılamadı'); }
@@ -1675,6 +1725,53 @@ function duplicateSel() {
   const a = Math.min(...all.map((n) => n.s)), b = Math.max(...all.map((n) => n.s + n.l));
   placePart(partOf(groups), a + Math.ceil((b - a) / 4) * 4);
 }
+// Ctrl+R (with notes selected) / Ctrl+B: the selection again, right after itself at the same
+// pitch, rounded to whole beats; the copy becomes the selection, so each press adds the next one.
+// The song grows to fit (up to MAX_BARS).
+function repeatSel() {
+  const groups = selByTrack();
+  if (!groups.length) { toast('Önce tekrarlanacak notaları seç (Ctrl+sürükle ya da Ctrl+tık)'); return; }
+  const all = groups.flatMap(([, ns]) => ns);
+  const a = Math.min(...all.map((n) => n.s)), b = Math.max(...all.map((n) => n.s + n.l));
+  const span = Math.ceil((b - a) / 4) * 4, need = Math.ceil((a + 2 * span) / 16);
+  if (need > MAX_BARS) { toast(`Şarkı en çok ${MAX_BARS} ölçü olabilir, sığmıyor`); return; }
+  placeNotes(groups.map(([t, ns]) => [t, ns.map((n) => ({ ...n, s: n.s + span }))]));
+  if (need > app.p.bars) {
+    while (app.p.chords.length < need) app.p.chords.push(null);
+    app.p.bars = need;
+    app.transport?.invalidate();
+    autosave(app.p);
+    renderBars();
+  }
+  roll.reveal(a + span, a + 2 * span);
+}
+// Arrow keys move the selected notes: ←/→ one beat (Shift: 1/16, Ctrl: one chord = one bar),
+// ↑/↓ one note of the scale (Serbest or Shift: a semitone, Ctrl: an octave). A held key is one
+// undo step; notes left on top of another one are dropped when the key is let go, like a drag.
+let nudging = false;
+function nudgeSel(e) {
+  const groups = selByTrack();
+  if (!groups.length) return;
+  const all = groups.flatMap(([, ns]) => ns), total = app.p.bars * 16;
+  const dir = e.code === 'ArrowRight' || e.code === 'ArrowUp' ? 1 : -1;
+  const edit = () => { if (!(e.repeat && nudging)) app.beginEdit(); nudging = true; };
+  if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
+    const a = Math.min(...all.map((n) => n.s)), b = Math.max(...all.map((n) => n.s + n.l));
+    const ds = Math.max(-a, Math.min(total - b, dir * (e.ctrlKey ? 16 : e.shiftKey ? 1 : 4)));
+    if (!ds) { if (!e.repeat) toast(dir < 0 ? 'Şarkının başında, daha sola gidemez' : 'Şarkının sonunda, daha sağa gidemez'); return; }
+    edit();
+    for (const n of all) n.s += ds;
+    roll.reveal(a + ds, b + ds);
+  } else {
+    const { key, scale } = app.p, inKey = app.ui.mode !== 'free' && !e.shiftKey;
+    const to = (p) => (e.ctrlKey ? p + 12 * dir : inKey ? shiftInScale(p, dir, key, scale) : p + dir);
+    if (all.some((n) => to(n.p) < 12 || to(n.p) > 115)) { if (!e.repeat) toast(dir > 0 ? 'Daha yukarı çıkamaz' : 'Daha aşağı inemez'); return; }
+    edit();
+    for (const n of all) n.p = to(n.p);
+    app.preview(Math.max(...all.map((n) => n.p)));
+  }
+  app.changed();
+}
 // Ctrl+C / Ctrl+V: Ctrl+V lays the copied part down where the mouse is (else at the start point).
 let clip = null;
 function copySel() {
@@ -1701,8 +1798,11 @@ function onKeyDown(e) {
     if (e.key === 'Escape') e.target.blur();
     return;
   }
+  // notes selected: the arrows move them (else they keep their own job, e.g. ↑/↓ octave)
+  if (e.code.startsWith('Arrow') && app.ui.selSet.size && !e.defaultPrevented && !e.altKey && !e.metaKey) { e.preventDefault(); nudgeSel(e); return; }
   if (e.ctrlKey || e.metaKey) {
-    const map = { KeyZ: () => undoRedo(e.shiftKey), KeyY: () => undoRedo(true), KeyS: () => saveProject(e.shiftKey), KeyO: openProject, KeyE: exportWav, KeyR: toggleRecord, KeyA: selectAll, KeyD: duplicateSel, KeyC: copySel, KeyV: pasteClip };
+    const map = { KeyZ: () => undoRedo(e.shiftKey), KeyY: () => undoRedo(true), KeyS: () => saveProject(e.shiftKey), KeyO: openProject, KeyE: exportWav, KeyA: selectAll, KeyD: duplicateSel, KeyC: copySel, KeyV: pasteClip,
+      KeyR: () => (app.ui.selSet.size ? repeatSel() : toggleRecord()), KeyB: repeatSel }; // Ctrl+R: repeat a selection, else record
     if (map[e.code]) { e.preventDefault(); if (!e.repeat) map[e.code](); }
     else if (['KeyP', 'KeyF', 'KeyG', 'KeyU'].includes(e.code)) e.preventDefault();
     return;
@@ -1745,6 +1845,7 @@ function onKeyDown(e) {
 }
 function onKeyUp(e) {
   if (e.code === 'Space') e.preventDefault();
+  if (nudging && e.code.startsWith('Arrow')) { nudging = false; roll.dedupe(); }
   if (!pressed.has(e.code)) return;
   const m = pressed.get(e.code);
   pressed.delete(e.code);

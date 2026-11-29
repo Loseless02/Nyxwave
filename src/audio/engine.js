@@ -85,7 +85,7 @@ export class Engine {
     this.sat.curve = satCurve(m.warmth);
     this.mix.gain.setTargetAtTime(1 / (1 + m.warmth * 0.8), t, 0.02);
     this.slow = m.slow;
-    const wet = 0.9 + (1 - m.slow) * 2.2; // slowed => wetter
+    const wet = 0.9 + Math.max(0, 1 - m.slow) * 2.2; // slowed => wetter; sped up stays as is
     this.rev.room.out.gain.setTargetAtTime(wet, t, 0.05);
     this.rev.hall.out.gain.setTargetAtTime(wet, t, 0.05);
     this.pumpAmt = m.pump;
