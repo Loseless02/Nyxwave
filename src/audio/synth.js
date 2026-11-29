@@ -31,8 +31,9 @@ export function sampleVoice(ctx, buf, midi, t, dur, vel, out, detune = 0, env = 
   const peak = vel * 0.9;
   g.gain.setValueAtTime(0, t);
   g.gain.linearRampToValueAtTime(peak, t + a);
-  src.start(t);
-  const natural = t + buf.duration / Math.pow(2, cents / 1200);
+  const off = Math.min(opts.offset || 0, buf.duration);
+  src.start(t, off);
+  const natural = t + (buf.duration - off) / Math.pow(2, cents / 1200);
   const h = { end: src.loop ? Infinity : natural + 0.05, released: false };
   src.onended = () => { g.disconnect(); };
   h.release = (rt) => {

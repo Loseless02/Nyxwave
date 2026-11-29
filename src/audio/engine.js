@@ -327,6 +327,14 @@ export class Engine {
     return sampleVoice(this.ctx, buf, 60, t, null, vel, track ? this.channel(track).input : this.mix, this.detune, { atk: 0, rel: 1 }, { root: 60, oneShot: true });
   }
 
+  // A sample clip on the song's lanes: the sound as recorded (not pitched by key), through the
+  // Sample channel, from `offset` seconds in, cut off after `dur` seconds.
+  playClip(track, id, t, dur, offset = 0) {
+    const buf = getBuffer(id);
+    if (!buf || !track || offset >= buf.duration) return silentVoice();
+    return sampleVoice(this.ctx, buf, 60, t, dur, 0.9, this.channel(track).input, this.detune, { atk: offset ? 0.3 : 0, rel: 0.4 }, { root: 60, offset });
+  }
+
   drum(track, kind, t, vel) {
     const row = track.rows?.[kind];
     const buf = row?.sample ? getBuffer(row.sample) : null;

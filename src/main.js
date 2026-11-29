@@ -1,6 +1,6 @@
-import { load, newProject, normalize, autosave, History, dedupeNotes, cloneTrack, switchMode, partEnd, newBeatId, copyPattern, BAR_CHOICES, MAX_BARS } from './state.js';
+import { load, newProject, normalize, autosave, History, dedupeNotes, cloneTrack, switchMode, partEnd, newBeatId, copyPattern, BAR_CHOICES, MAX_BARS, MAX_LANES } from './state.js';
 import { Engine, ECHO_TIMES } from './audio/engine.js';
-import { Transport, stepDur, drumAt } from './audio/transport.js';
+import { Transport, stepDur, drumAt, drumLayers } from './audio/transport.js';
 import { Voice, CHARACTERS } from './audio/voice.js';
 import { renderSong, encodeWav } from './audio/render.js';
 import { PRESETS, PRESET_CATS, KITS } from './audio/presets.js';
@@ -14,7 +14,7 @@ import { Layout } from './ui/layout.js';
 import { Settings } from './ui/settings.js';
 import { sceneView, ROOM_PRESET } from './ui/scene.js';
 import { loadSettings, saveSettings } from './ui/keymap.js';
-import { library, loadLibrary, importFiles, removeSample, sampleName, getBytes, addSample, ACCEPT } from './audio/samples.js';
+import { library, loadLibrary, importFiles, removeSample, sampleName, getBytes, addSample, getBuffer, ACCEPT } from './audio/samples.js';
 import { STARTED, clockText, syncDiscord } from './discord.js';
 
 const $ = (s) => document.querySelector(s);
@@ -243,7 +243,7 @@ function renderHeader() {
 function renderBars() {
   const n = app.p.bars, list = [...new Set([...BAR_CHOICES, n])].sort((a, b) => a - b), fit = contentBars();
   $('#bars').replaceChildren(...list.map((v) => h('option', { value: v, selected: v === n }, `${v} ölçü`)),
-    ...(fit && fit !== n ? [h('option', { value: 'fit' }, `Bittiği yerde bitir (${fit} ölçü)`)] : []));
+    ...(app.p.mode === 'song' && fit && fit !== n ? [h('option', { value: 'fit' }, `Bittiği yerde bitir (${fit} ölçü)`)] : []));
   $('#bars').title = app.p.mode === 'song' ? 'Şarkının uzunluğu (en çok 64 ölçü)' : 'Döngünün uzunluğu: Melodi modunda bu kadar ölçü tekrar eder';
 }
 
@@ -335,7 +335,7 @@ function sendToSong(withNotes = true, ok = false) {
   if (withNotes) for (let i = 0; i < p.bars; i++) if (p.chords[i]) song.chords[at / 16 + i] = { ...p.chords[i] };
   let beat = null;
   if (hasBeat) {
-    beat = { id: newBeatId(song.beats), s: at, n: len, pat: copyPattern(dr.pattern) };
+    beat = { id: newBeatId(song.beats), s: at, n: len, lane: 0, pat: copyPattern(dr.pattern) };
     beat.name = 'Beat ' + beat.id.slice(1);
     song.beats.push(beat);
   }
@@ -523,9 +523,9 @@ app.selectTrack = selectTrack;
 
 // Does this channel have anything to play (notes, drum hits, a vocal take)?
 function trackFilled(t) {
-  if (t.kind === 'synth') return t.notes.length > 0;
+  if (t.kind === 'synth') return t.notes.length > 0 || (t.id === 'smp' && app.p.mode === 'song' && app.p.beats.some((b) => b.smp));
   if (t.kind === 'voice') return !!app.voice?.take;
-  const pats = app.p.mode === 'song' ? app.p.beats.map((b) => b.pat) : [t.pattern];
+  const pats = app.p.mode === 'song' ? app.p.beats.filter((b) => b.pat).map((b) => b.pat) : [t.pattern];
   return pats.some((pat) => pat && Object.values(pat).some((row) => row?.some?.(Boolean)));
 }
 const FILLED_SVG = '<svg viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="2" width="6" height="2" rx="1"/><rect x="4" y="5" width="7" height="2" rx="1"/><rect x="2" y="8" width="5" height="2" rx="1"/></svg>';
@@ -706,10 +706,12 @@ function renderTools() {
 function applyView() {
   seg($('#view'), settings.view || 'auto', (v) => { settings.view = v; saveUi(); applyView(); });
   $('#follow').setAttribute('aria-pressed', String(settings.follow));
+  $('#snap').setAttribute('aria-pressed', String(settings.snap));
   roll.dirty = true;
 }
 const flipSetting = (k) => () => { settings[k] = !settings[k]; saveUi(); applyView(); };
 $('#follow').onclick = flipSetting('follow');
+$('#snap').onclick = flipSetting('snap');
 $('#fit').onclick = () => roll.fitAll();
 const setOct = (d) => { app.ui.octave = Math.max(1, Math.min(6, app.ui.octave + d)); renderTools(); buildPiano(); };
 $('#octdn').onclick = () => setOct(-1);
@@ -895,7 +897,7 @@ function toggleLoop() {
 }
 function openLoopMenu(x, y, bar) {
   const L = app.p.loop, tr = app.track;
-  const end = bar && bar !== app.p.bars ? [[`${app.p.mode === 'song' ? 'Şarkı' : 'Döngü'} ${bar}. ölçünün sonunda bitsin`, () => setBars(bar)]] : [];
+  const end = bar && bar !== app.p.bars && app.p.mode === 'song' ? [[`Şarkı ${bar}. ölçünün sonunda bitsin`, () => setBars(bar)]] : [];
   if (!L) { openMenu(x, y, [...end, ['Döngü oluştur (2 ölçü)', toggleLoop]]); return; }
   const lb = loopLabel(L);
   openMenu(x, y, [
@@ -949,7 +951,7 @@ let drumCells = [], drumNames = {}, paint = null;
 // What the Davul panel edits: Melodi's drum grid, or in Şarkı mode the selected beat clip.
 function drumTarget() {
   if (app.p.mode !== 'song') return { pat: app.p.tracks.find((t) => t.kind === 'drums').pattern, beat: null };
-  const b = app.p.beats.find((x) => x.id === app.ui.beat);
+  const b = app.p.beats.find((x) => x.id === app.ui.beat && x.pat); // a sound clip has no drum grid
   return b ? { pat: b.pat, beat: b } : null;
 }
 function renderDrums() {
@@ -1038,7 +1040,7 @@ app.drumFlash = (row) => {
 function selectBeat(id) {
   if (app.ui.beat === id) return;
   app.ui.beat = id;
-  if (id) layout.open('drums');
+  if (id && app.p.beats.find((b) => b.id === id)?.pat) layout.open('drums');
   renderDrums();
   roll.dirty = true;
 }
@@ -1054,14 +1056,15 @@ app.beatsChanged = () => {
   app.changed();
   renderDrums();
 };
-// src: pattern to copy (null = empty); at: start step (null = after the last beat)
-function addBeat(src, at, n = null) {
+// src: pattern to copy (null = empty); at: start step (null = after the last clip on that lane)
+const laneEnd = (lane) => app.p.beats.reduce((e, b) => (b.lane === lane ? Math.max(e, b.s + b.n) : e), 0);
+function addBeat(src, at, n = null, lane = 0) {
   const p = app.p, max = MAX_BARS * 16;
-  const s = at ?? p.beats.reduce((e, b) => Math.max(e, b.s + b.n), 0);
+  const s = at ?? laneEnd(lane);
   if (s + 16 > max) { toast(`Şarkı en çok ${MAX_BARS} ölçü olabilir`); return; }
   app.beginEdit();
   const len = n ?? 16 * (src ? Math.min(p.other?.bars || 4, 8) : 4);
-  const b = { id: newBeatId(p.beats), s, n: Math.min(len, max - s), pat: copyPattern(src || {}) };
+  const b = { id: newBeatId(p.beats), s, n: Math.min(len, max - s), lane, pat: copyPattern(src || {}) };
   b.name = 'Beat ' + b.id.slice(1);
   p.beats.push(b);
   app.ui.beat = null;
@@ -1077,18 +1080,41 @@ function removeBeat(b) {
   renderDrums();
   toast(`${b.name} silindi · Ctrl+Z geri alır`);
 }
-function openBeatMenu(b, x, y, step) {
+// A loaded sound as a clip on a lane: as long as the sound (in steps at this tempo), repeats
+// when its right edge is pulled out. It plays through the Sample channel (its volume, effects, M/S).
+function addClip(id, at, lane = 0, n = null) {
+  const p = app.p, max = MAX_BARS * 16, buf = getBuffer(id);
+  if (!buf) { toast('Bu ses yüklü değil'); return; }
+  const len = Math.max(1, Math.round(buf.duration / stepDur(p, 1)));
+  const s = at ?? laneEnd(lane);
+  if (s + 1 > max) { toast(`Şarkı en çok ${MAX_BARS} ölçü olabilir`); return; }
+  app.beginEdit();
+  const b = { id: newBeatId(p.beats), name: sampleName(id), smp: id, s, n: Math.min(n ?? len, max - s), len, lane };
+  p.beats.push(b);
+  app.ui.beat = null;
+  selectBeat(b.id);
+  app.beatsChanged();
+  renderTracks();
+  toast(`${b.name}: ${s / 16 + 1}. ölçü. Sürükle: taşı, aşağı/yukarı: başka satır · ucundan çek: tekrarlayarak uzat`);
+}
+function openBeatMenu(b, x, y, step, lane = 0) {
   const dr = app.p.tracks.find((t) => t.kind === 'drums');
   if (!b) {
+    const sounds = [...library.values()];
     openMenu(x, y, [
-      ["Melodi'deki beat'i buraya koy", () => addBeat(dr.pattern, step)],
-      ['Boş beat koy', () => addBeat(null, step)],
+      ["Melodi'deki beat'i buraya koy", () => addBeat(dr.pattern, step, null, lane)],
+      ['Boş beat koy', () => addBeat(null, step, null, lane)],
+      ...sounds.map((sm) => [`Ses koy: ${sm.name}`, () => addClip(sm.id, step, lane)]),
+      ...(sounds.length ? [] : [['Ses koymak için önce Sesler paneline bir ses yükle', () => layout.open('sounds')]]),
     ]);
     return;
   }
   selectBeat(b.id);
+  const below = Math.min(MAX_LANES - 1, b.lane + 1);
+  const dup = (s, lane2) => (b.smp ? addClip(b.smp, s, lane2, b.n) : addBeat(b.pat, s, b.n, lane2));
   openMenu(x, y, [
-    ['Çoğalt (hemen sağına)', () => addBeat(b.pat, b.s + b.n, b.n)],
+    ['Çoğalt (hemen sağına)', () => dup(b.s + b.n, b.lane)],
+    ...(below !== b.lane ? [['Çoğalt (alt satıra, aynı yere)', () => dup(b.s, below)]] : []),
     ['Sil', () => removeBeat(b)],
   ]);
 }
@@ -1099,8 +1125,8 @@ let drumNow = -1;
 function updateDrumNow(pos) {
   let s = -1;
   if (pos != null) {
-    const hit = drumAt(app.p, Math.floor(pos)), tg = drumTarget();
-    if (hit && tg && hit[0] === tg.pat) s = hit[1];
+    const tg = drumTarget(), hit = tg && drumLayers(app.p, Math.floor(pos)).find((l) => l[0] === tg.pat);
+    if (hit) s = hit[1];
   }
   if (s === drumNow) return;
   drumCells[drumNow]?.forEach((c) => c.classList.remove('now'));
@@ -1486,6 +1512,7 @@ function usedSamples(p) {
     if (t.preset?.startsWith('smp:') && t.preset.length > 4) ids.add(t.preset.slice(4));
     for (const r of Object.values(t.rows || {})) if (r.sample) ids.add(r.sample);
   }
+  for (const b of [...(p.beats || []), ...(p.other?.beats || [])]) if (b.smp) ids.add(b.smp); // sound clips on the lanes
   return [...ids];
 }
 // The project file you opened or last saved: "Kaydet" writes back to it, "Farklı kaydet" asks.

@@ -1,6 +1,6 @@
 [package]
 name = "nyxwave"
-version = "0.7.0"
+version = "0.8.0"
 description = "Nyxwave - simple synthwave music maker"
 authors = ["atherion"]
 edition = "2021"

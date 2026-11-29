@@ -15,34 +15,47 @@ export function buildIndex(project) {
 
 export const stepDur = (project, slow) => 60 / (project.bpm * slow) / 4;
 
-// The drum pattern playing at `step` and the position in it, or null.
-// Melodi: the drum grid repeats every bar. Şarkı: beat clips (the later one wins where they overlap).
-export function drumAt(project, step) {
+// Every drum pattern playing at `step`, as [pattern, position in it, clip].
+// Melodi: the drum grid repeats every bar. Şarkı: beat clips, on any lane; clips stacked on
+// different lanes all play together.
+export function drumLayers(project, step) {
   if (project.mode === 'song') {
-    let best = null;
-    for (const b of project.beats || []) if (step >= b.s && step < b.s + b.n && (!best || b.s >= best.s)) best = b;
-    return best ? [best.pat, (step - best.s) % 16, best] : null;
+    return (project.beats || []).filter((b) => b.pat && step >= b.s && step < b.s + b.n).map((b) => [b.pat, (step - b.s) % 16, b]);
   }
   const dr = project.tracks.find((x) => x.kind === 'drums');
-  return dr ? [dr.pattern, step % 16, null] : null;
+  return dr ? [[dr.pattern, step % 16, null]] : [];
 }
+// One of them (the latest-starting clip), for things that write into a single pattern.
+export function drumAt(project, step) {
+  let best = null;
+  for (const l of drumLayers(project, step)) if (!best || (l[2] && l[2].s >= best[2].s)) best = l;
+  return best;
+}
+// Sample clips (Şarkı mode) that cover `step`.
+export const clipsAt = (project, step) => (project.mode === 'song' ? (project.beats || []).filter((b) => b.smp && step >= b.s && step < b.s + b.n) : []);
 
 // Schedule everything that starts on `step` at time `t`. Returns voice handles.
-export function scheduleStep(e, project, idx, step, t, sd, onVoice) {
+// join: playback starts (or loops back) here, so sample clips already under way join in mid-way.
+export function scheduleStep(e, project, idx, step, t, sd, onVoice, join = false) {
   const total = project.bars * 16;
+  const add = (v) => { if (onVoice) onVoice(v); };
   for (const { tr, n } of idx.get(step) || []) {
     // not `onVoice?.(e.playNote(...))`: optional call would skip playNote when onVoice is missing
-    const v = e.playNote(tr, n.p, t, Math.min(n.l, total - n.s) * sd, n.v ?? 0.8);
-    if (onVoice) onVoice(v);
+    add(e.playNote(tr, n.p, t, Math.min(n.l, total - n.s) * sd, n.v ?? 0.8));
   }
   const dr = project.tracks.find((x) => x.kind === 'drums');
-  const hit = dr && drumAt(project, step);
-  if (hit) {
-    const [pat, s] = hit;
-    for (const row of DRUM_ROWS) {
-      const v = pat[row.id]?.[s];
-      if (v) e.drum(dr, row.id, t, v === 2 ? 1 : 0.72);
-    }
+  const layers = dr ? drumLayers(project, step) : [];
+  for (const row of DRUM_ROWS) {
+    let v = 0; // stacked beats hitting the same drum on the same step play it once, the loudest
+    for (const [pat, s] of layers) v = Math.max(v, pat[row.id]?.[s] || 0);
+    if (v) e.drum(dr, row.id, t, v === 2 ? 1 : 0.72);
+  }
+  const smp = project.tracks.find((x) => x.id === 'smp');
+  for (const c of clipsAt(project, step)) {
+    const into = (step - c.s) % c.len; // the clip repeats every `len` steps
+    if (into && !join) continue;
+    const left = Math.min(c.len - into, c.s + c.n - step, total - step);
+    add(e.playClip(smp, c.smp, t, left * sd, into * sd * e.slow)); // offset in the sound itself (Hız pitches it)
   }
 }
 
@@ -70,6 +83,7 @@ export class Transport {
     this.playing = true;
     this.idx = null;
     this.endAt = null;
+    this.join = true;
     this.hooks.onStart?.(fromStep, this.next);
     this.tick();
     this.worker.postMessage('start');
@@ -103,9 +117,10 @@ export class Transport {
       const lp = this.loop || this.hooks.loop?.();
       const end = lp ? Math.min(lp.b, total) : total;
       if (this.step >= end && !lp && p.mode === 'song') { this.endAt = this.next; return; }
-      if (this.step >= end) { this.step = lp && lp.a < total ? lp.a : 0; this.hooks.onLoop?.(this.next, this.step); }
+      if (this.step >= end) { this.step = lp && lp.a < total ? lp.a : 0; this.join = true; this.hooks.onLoop?.(this.next, this.step); }
       const sd = stepDur(p, this.e.slow);
-      scheduleStep(this.e, p, this.idx, this.step, this.next, sd, (v) => this.voices.add(v));
+      scheduleStep(this.e, p, this.idx, this.step, this.next, sd, (v) => this.voices.add(v), this.join);
+      this.join = false;
       this.hooks.onStep?.(this.step, this.next);
       this.queue.push({ step: this.step, time: this.next, sd });
       const sw = p.swing * 0.33;

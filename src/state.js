@@ -98,13 +98,27 @@ function normPart(q) {
   return out;
 }
 
+// The song's clip lanes: beat clips ({pat}) and sample clips ({smp, len}: a loaded sound that
+// repeats every `len` steps over the clip's length n). `lane` is the row they sit on; clips on
+// different lanes play together.
+export const MAX_LANES = 6;
 function normBeats(list) {
   if (!Array.isArray(list)) return [];
-  return list.filter((b) => b && b.pat).map((b, i) => ({
+  const lane = (b) => Math.max(0, Math.min(MAX_LANES - 1, Math.round(+b.lane) || 0));
+  return list.filter((b) => b && (b.pat || b.smp)).map((b, i) => (b.smp ? {
+    id: String(b.id || 'b' + (i + 1)),
+    name: String(b.name || 'Ses'),
+    smp: String(b.smp),
+    s: Math.max(0, Math.round(+b.s) || 0),
+    n: Math.max(1, Math.round(+b.n) || 16),
+    len: Math.max(1, Math.round(+b.len) || 16),
+    lane: lane(b),
+  } : {
     id: String(b.id || 'b' + (i + 1)),
     name: String(b.name || `Beat ${i + 1}`),
     s: Math.max(0, Math.round(+b.s) || 0),
     n: Math.max(16, Math.round((+b.n || 16) / 16) * 16),
+    lane: lane(b),
     pat: Object.fromEntries(DRUM_ROWS.map((r) => [r.id, Array.from({ length: 16 }, (_, k) => [0, 1, 2].includes(b.pat[r.id]?.[k]) ? b.pat[r.id][k] : 0)])),
   }));
 }

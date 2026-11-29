@@ -167,6 +167,7 @@ export class Settings {
       h('div', { class: 'row' }, h('span', {}, 'Çizgilerin arkasında kalan iz'), choice('trail', [['short', 'Kısa'], ['mid', 'Orta'], ['long', 'Uzun']])),
       tog('grid', 'Izgara (çizgiler görünümünde)', 'Ambiyans kapalıyken çizgilerin arkasına nota satırları çizer.'),
       tog('follow', 'Takip', 'Çalarken ekran kendiliğinden kayar.'),
+      tog('snap', 'Mıknatıs', 'Taşınan nota yakındaki nota başına/sonuna ya da ölçü çizgisine yapışır. Alt basılıyken yapışmaz.'),
       tog('clock', 'Oturum süresi', 'Klavyenin üstündeki çubukta, Nyxwave açıldığından beri geçen süre.'),
       h('div', { class: 'row' }, h('span', {}, 'Panellerin yeri ve boyutu'),
         h('button', { class: 'btn', onclick: () => this.layout.reset(DEFAULT_LAYOUT) }, 'Yerleşimi sıfırla')),

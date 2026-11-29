@@ -55,6 +55,7 @@ export class Ambient {
   // area = {x, y, w, h}; beat = position in beats (moves the floor); I = intensity 0..1
   draw(g, area, beat, playing, I, colors) {
     const { x, y, w, h } = area;
+    if (w <= 0 || h <= 0) return; // canvas not laid out yet (or squeezed by the header)
     const hz = y + h * 0.58; // horizon
     const kick = this.kick * I, snare = this.snare * I;
 
