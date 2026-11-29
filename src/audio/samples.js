@@ -8,6 +8,12 @@ export const ACCEPT = 'audio/*,.wav,.mp3,.ogg,.oga,.flac,.m4a,.aac,.opus,.webm,.
 
 export const library = new Map(); // id -> { id, name, buf }
 
+// Forget every loaded sound (Her şeyi sıfırla).
+export async function clearLibrary() {
+  await tx('readwrite', (s) => s.clear());
+  library.clear();
+}
+
 let dbp = null;
 function db() {
   dbp ||= new Promise((res, rej) => {

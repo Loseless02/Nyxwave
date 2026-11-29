@@ -16,13 +16,15 @@ function noiseBuf(ctx) {
 }
 
 // Sampler voice: plays a user sample pitched from its root note.
-// opts: { root, oneShot (play to the end, ignore note length), loop }
+// opts: { root, oneShot (play to the end, ignore note length), loop, loopStart/loopEnd (s), offset (s),
+//         fade: [[time, 0..1], ...] gain points instead of the attack }
 export function sampleVoice(ctx, buf, midi, t, dur, vel, out, detune = 0, env = { atk: 1, rel: 1 }, opts = {}) {
   const src = ctx.createBufferSource();
   src.buffer = buf;
   const cents = (midi - (opts.root ?? 60)) * 100 + detune;
   src.detune.value = cents;
   src.loop = !!opts.loop && !opts.oneShot;
+  if (src.loop && opts.loopEnd) { src.loopStart = opts.loopStart || 0; src.loopEnd = Math.min(opts.loopEnd, buf.duration); }
   const g = ctx.createGain();
   g.gain.value = 0;
   src.connect(g).connect(out);
@@ -30,7 +32,8 @@ export function sampleVoice(ctx, buf, midi, t, dur, vel, out, detune = 0, env = 
   const r = 0.05 + 0.12 * env.rel * env.rel;
   const peak = vel * 0.9;
   g.gain.setValueAtTime(0, t);
-  g.gain.linearRampToValueAtTime(peak, t + a);
+  if (opts.fade) for (const [ft, lv] of opts.fade) g.gain.linearRampToValueAtTime(peak * lv, Math.max(ft, t + 0.003)); // [time, 0..1]
+  else g.gain.linearRampToValueAtTime(peak, t + a);
   const off = Math.min(opts.offset || 0, buf.duration);
   src.start(t, off);
   const natural = t + (buf.duration - off) / Math.pow(2, cents / 1200);

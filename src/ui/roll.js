@@ -1,4 +1,4 @@
-import { midiName, inScale, snapToScale, scaleDeg, shiftInScale, mod12, chordLabel, resolveChord, roman } from '../music/theory.js';
+import { midiName, inScale, snapToScale, scaleDeg, shiftInScale, mod12, chordLabel, resolveChord, chordRoman } from '../music/theory.js';
 import { DRUM_ROWS } from '../audio/drums.js';
 import { dedupeNotes, MAX_BARS, MAX_LANES } from '../state.js';
 import { drumLayers } from '../audio/transport.js';
@@ -60,6 +60,7 @@ export class Roll {
     this.hover = null;
     this.lineHover = null;
     this.drag = null;
+    this.drop = null; // a sound dragged in from the Sesler panel: { s, lane, n }
     this.dirty = true;
     this.disp = new WeakMap(); // note -> eased {s, l, p} for the lines view
     this.amb = new Ambient();
@@ -96,6 +97,7 @@ export class Roll {
     let n = 1;
     for (const b of this.app.p.beats || []) n = Math.max(n, b.lane + 1);
     if (this.drag?.type === 'beatMove') n = Math.max(n, this.drag.b.lane + 2);
+    if (this.drop) n = Math.max(n, this.drop.lane + 1);
     return Math.min(MAX_LANES, n);
   }
   laneAt(y) { return Math.max(0, Math.min(MAX_LANES - 1, Math.floor((y - CHORD_END) / LANE_H))); }
@@ -107,6 +109,11 @@ export class Roll {
   nearMark(x) { return Math.abs(x - this.markX()) <= 6; }
   // the song's end flag (Şarkı only: a Melodi loop just repeats, its length is set in the bar list)
   nearEnd(x) { return this.song && Math.abs(x - this.X(this.app.p.bars * 16)) <= 6; }
+  // The notes a click on row `p` writes: that note (Serbest), the nearest note of the scale
+  // (Gamda kal), or a chord built on it (Akor, black keys too).
+  placePitches(p) {
+    return this.app.live.expand(p).map((m) => Math.max(12, Math.min(115, m)));
+  }
   // Ruler positions snap to beats; hold Alt for single steps.
   snapStep(x, fine) {
     const q = fine ? 1 : 4;
@@ -338,16 +345,15 @@ export class Roll {
     } else {
       this.sel.clear();
       const s = Math.floor(this.stepAt(x));
-      let p = this.pitchAt(y);
-      if (app.ui.mode !== 'free') p = snapToScale(p, app.p.key, app.p.scale);
+      const ps = this.placePitches(this.pitchAt(y));
       if (s < 0 || s >= total) { this.dirty = true; return; }
       app.beginEdit();
-      const n = { s, l: Math.max(1, Math.min(app.ui.drawLen, total - s)), p, v: 0.8 };
-      tr.notes.push(n);
-      this.sel.add(n);
-      app.preview(p);
-      // keep holding to move the new note around, like FL Studio
-      this.drag = { type: 'move', anchor: n, sx: x, sy: y, began: true, orig: [{ n, s: n.s, p: n.p, l: n.l }] };
+      const l = Math.max(1, Math.min(app.ui.drawLen, total - s));
+      const nn = ps.map((p) => ({ s, l, p, v: 0.8 }));
+      tr.notes.push(...nn);
+      nn.forEach((n) => { this.sel.add(n); app.preview(n.p); });
+      // keep holding to move the new note (or chord) around, like FL Studio
+      this.drag = { type: 'move', anchor: nn[0], sx: x, sy: y, began: true, chord: nn.length > 1, orig: nn.map((n) => ({ n, s: n.s, p: n.p, l: n.l })) };
       app.changed();
     }
     this.dirty = true;
@@ -451,6 +457,20 @@ export class Roll {
     b.s = s; b.n = n; b.lane = lane;
     app.beatsChanged?.(); // the song grows if a clip now runs past its end
     this.dirty = true;
+  }
+
+  // Where a sound dragged in from the Sesler panel lands: on the lane under the mouse (or the
+  // empty one under them), else the first lane with room. Starts on a beat (Alt: any step).
+  dropSpot(x, y, len, fine) {
+    this.syncHdr();
+    const max = MAX_BARS * 16, q = fine ? 1 : 4;
+    const s = Math.max(0, Math.min(max - 1, Math.round(this.stepAt(x) / q) * q));
+    const used = this.app.p.beats || [], room = Math.min(MAX_LANES, Math.max(1, ...used.map((b) => b.lane + 2)));
+    if (y >= CHORD_END && y < CHORD_END + room * LANE_H) return { s, lane: Math.min(this.laneAt(y), room - 1) };
+    const free = (l) => !used.some((b) => b.lane === l && b.s < s + len && s < b.s + b.n);
+    let lane = 0;
+    while (lane < MAX_LANES - 1 && !free(lane)) lane++;
+    return { s, lane };
   }
 
   // ---- lines view editing: reshape only ----
@@ -659,10 +679,11 @@ export class Roll {
       // With "Gamda kal" a group moves by scale steps, so a moved chord or melody stays in key.
       const { key, scale } = app.p, inKey = app.ui.mode !== 'free';
       const k = inKey ? scaleDeg(snapDir(a.p + dp, dp, key, scale), key, scale) - scaleDeg(a.p, key, scale) : 0;
-      const to = (o) => Math.max(12, Math.min(115, inKey ? shiftInScale(o.p, k, key, scale) : o.p + dp));
+      const fresh = d.chord && this.placePitches(this.pitchAt(y)); // a chord just placed: rebuilt on the row under the mouse
+      const to = fresh ? (o) => fresh[d.orig.indexOf(o)] ?? o.p : (o) => Math.max(12, Math.min(115, inKey ? shiftInScale(o.p, k, key, scale) : o.p + dp));
       if (a.n.s !== a.s + ds || a.n.p !== to(a)) {
         if (!d.began) { app.beginEdit(); d.began = true; }
-        if (a.n.p !== to(a)) app.preview(to(a));
+        if (a.n.p !== to(a)) (fresh || [to(a)]).forEach((m) => app.preview(m));
         for (const o of d.orig) { o.n.s = o.s + ds; o.n.p = to(o); }
         app.changed();
       }
@@ -933,17 +954,17 @@ export class Roll {
     const hv = this.hover;
     if (hv && !this.drag && active.kind === 'synth' && hv.x > GUT && hv.y > HDR && !this.noteAt(hv.x, hv.y)) {
       const s = Math.floor(this.stepAt(hv.x));
-      let p = this.pitchAt(hv.y);
-      if (app.ui.mode !== 'free') p = snapToScale(p, app.p.key, app.p.scale);
       if (s >= 0 && s < app.p.bars * 16) {
-        const x = this.X(s), y = this.Y(p), wd = app.ui.drawLen * this.pps;
-        g.fillStyle = active.color;
-        g.globalAlpha = 0.22;
-        roundRect(g, x + 0.5, y + 1, wd - 1.5, this.row - 2, 3); g.fill();
-        g.globalAlpha = 0.7;
-        g.strokeStyle = active.color; g.setLineDash([3, 3]); g.lineWidth = 1;
-        roundRect(g, x + 0.5, y + 1, wd - 1.5, this.row - 2, 3); g.stroke();
-        g.setLineDash([]); g.globalAlpha = 1;
+        for (const p of this.placePitches(this.pitchAt(hv.y))) { // Akor: the whole chord
+          const x = this.X(s), y = this.Y(p), wd = app.ui.drawLen * this.pps;
+          g.fillStyle = active.color;
+          g.globalAlpha = 0.22;
+          roundRect(g, x + 0.5, y + 1, wd - 1.5, this.row - 2, 3); g.fill();
+          g.globalAlpha = 0.7;
+          g.strokeStyle = active.color; g.setLineDash([3, 3]); g.lineWidth = 1;
+          roundRect(g, x + 0.5, y + 1, wd - 1.5, this.row - 2, 3); g.stroke();
+          g.setLineDash([]); g.globalAlpha = 1;
+        }
       }
     }
     this.drawPastEnd();
@@ -1317,7 +1338,7 @@ export class Roll {
         const lw = g.measureText(label).width;
         g.fillStyle = '#6f6a88';
         g.font = `500 10px ${FONT}`;
-        g.fillText(roman(c.deg, ch.ints), x + 12 + lw, 42);
+        g.fillText(chordRoman(c, ch), x + 12 + lw, 42);
       } else if (bw >= 52) {
         g.fillStyle = '#4b4662';
         g.font = `500 12px ${FONT}`;
@@ -1402,6 +1423,11 @@ export class Roll {
         if (xr > GUT && xr < this.w) g.fillRect(xr, y + 4, 1, hh - 8);
       }
       if (b.smp) {
+        // fades: the part above the ramp is darkened
+        const sp = 60 / app.p.bpm / 4, fi = Math.min(w, ((b.fin || 0) / sp) * pps), fo = Math.min(w, ((b.fout || 0) / sp) * pps);
+        g.fillStyle = 'rgba(7,6,13,0.5)'; g.strokeStyle = 'rgba(255,255,255,0.55)'; g.lineWidth = 1;
+        if (fi > 1) { g.beginPath(); g.moveTo(x, y + hh); g.lineTo(x + fi, y); g.lineTo(x, y); g.closePath(); g.fill(); g.beginPath(); g.moveTo(x, y + hh); g.lineTo(x + fi, y); g.stroke(); }
+        if (fo > 1) { g.beginPath(); g.moveTo(x + w - fo, y); g.lineTo(x + w, y + hh); g.lineTo(x + w, y); g.closePath(); g.fill(); g.beginPath(); g.moveTo(x + w - fo, y); g.lineTo(x + w, y + hh); g.stroke(); }
         const pk = peaksOf(b.smp), mid = y + hh / 2 + 3, amp = (hh - 12) / 2;
         if (pk) {
           g.fillStyle = sel ? 'rgba(255,255,255,0.75)' : rgba(C, 0.75);
@@ -1429,7 +1455,8 @@ export class Roll {
         g.fillStyle = sel ? '#ffffff' : b.smp ? '#c9f7fa' : '#ddd3ff';
         g.font = `600 10px ${FONT}`;
         const reps = b.n / every;
-        g.fillText(reps > 1 && Number.isInteger(reps) ? `${b.name} ×${reps}` : b.name, Math.max(x, GUT) + 6, y + 10);
+        const tags = b.smp ? [(b.speed ?? 1) !== 1 ? '%' + Math.round(b.speed * 100) : '', b.pitch ? (b.pitch > 0 ? '+' : '') + b.pitch : ''].filter(Boolean).join(' ') : '';
+        g.fillText((reps > 1 && Number.isInteger(reps) ? `${b.name} ×${reps}` : b.name) + (tags ? ' · ' + tags : ''), Math.max(x, GUT) + 6, y + 10);
       }
       if (w > 14) { // grip: pull the right edge to repeat
         g.fillStyle = 'rgba(255,255,255,0.5)';
@@ -1437,7 +1464,15 @@ export class Roll {
         g.fillRect(x + w - 4, y + hh / 2 - 5, 1, 10);
       }
     }
-    if (!beats.length) {
+    if (this.drop) { // a sound being dragged in from the Sesler panel
+      const d = this.drop, x = this.X(d.s), y = y0 + d.lane * LANE_H + 2;
+      g.fillStyle = rgba(SMP_C, 0.18);
+      roundRect(g, x + 0.5, y, d.n * pps - 1, hh, 5); g.fill();
+      g.strokeStyle = SMP_C; g.setLineDash([4, 3]); g.lineWidth = 1;
+      roundRect(g, x + 0.5, y + 0.5, d.n * pps - 1, hh - 1, 5); g.stroke();
+      g.setLineDash([]);
+    }
+    if (!beats.length && !this.drop) {
       g.fillStyle = 'rgba(169,139,255,0.6)';
       g.font = `500 11px ${FONT}`;
       g.fillText('Boş · sağ tıkla: beat ya da yüklediğin bir ses koy · Melodi modunda Davul panelinden "Şarkıya aktar"', GUT + 10, y0 + 19);

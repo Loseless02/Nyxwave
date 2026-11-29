@@ -371,6 +371,12 @@ details.fx summary:hover { color: var(--text); }
 .smp { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 6px; align-items: center; padding: 4px 4px 4px 2px; border-radius: 8px; }
 .smp:hover { background: rgba(255, 255, 255, 0.03); }
 .smp .tri { width: 0; height: 0; border-left: 8px solid var(--text); border-top: 5px solid transparent; border-bottom: 5px solid transparent; margin-left: 2px; }
+.smp .play.on .tri { width: 9px; height: 9px; border: 0; margin: 0; background: var(--text); border-radius: 1.5px; } /* playing: a stop square */
+.smp[draggable="true"] { cursor: grab; }
+.trk .nm input.rename { width: 100%; min-width: 0; font: inherit; color: var(--text); background: rgba(0, 0, 0, 0.35); border: 1px solid var(--c); border-radius: 5px; padding: 1px 5px; outline: none; }
+.clipbox { padding: 8px 8px 6px; margin: 4px 0 8px; border: 1px solid rgba(63, 224, 232, 0.35); border-radius: 10px; background: rgba(63, 224, 232, 0.05); }
+.clipbox .clipname { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #c9f7fa; font-size: 13px; }
+.smpwave { display: block; width: 100%; height: 46px; margin: -2px 0 4px; cursor: pointer; touch-action: none; }
 .smpname { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .smpname small { color: var(--dim); margin-left: 6px; font-size: 11px; }
 .smp select.use { max-width: 120px; font-size: 12px; padding: 3px 4px; }
@@ -421,6 +427,22 @@ body.dropping::after {
 .popover button span { color: var(--dim); font-size: 11px; }
 .popover button.cur { background: rgba(255, 79, 176, 0.15); }
 .popover hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
+/* chord picker: chords of the scale on the left, any chord (root on a little keyboard + type) on the right */
+.cp { display: flex; gap: 8px; }
+.cp-scale { min-width: 200px; }
+.cp-any { width: 200px; padding: 4px 4px 2px 10px; border-left: 1px solid var(--line); }
+.cp-head { display: flex; justify-content: space-between; align-items: baseline; padding: 4px 0 8px; color: var(--muted); font-size: 11px; }
+.cp-name { font: 600 13px var(--display); color: var(--text); }
+.popover .cp-keys { position: relative; width: 182px; height: 74px; margin-bottom: 10px; }
+.popover .cp-key { position: absolute; top: 0; display: flex; width: 25px; height: 74px; padding: 0 0 5px; gap: 0; justify-content: center; align-items: flex-end; border-radius: 0 0 5px 5px; background: #cdc8da; color: #2a2535; font-size: 9px; }
+.popover .cp-key.blk { width: 18px; height: 46px; z-index: 1; background: #1d1a28; color: #b9b3cc; border: 1px solid #3a3450; }
+.popover .cp-key:hover { background: #fff; }
+.popover .cp-key.blk:hover { background: #3a3350; }
+.popover .cp-key.on { background: var(--accent, #ff4fb0); color: #fff; }
+.cp-qs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px; }
+.popover .cp-q { justify-content: center; padding: 5px 2px; font-size: 12px; background: rgba(255, 255, 255, 0.04); }
+.popover .cp-q.on { background: rgba(255, 79, 176, 0.28); color: #fff; }
+.cp-note { margin: 8px 0 2px; color: var(--dim); font-size: 10.5px; line-height: 1.4; }
 .toast {
   position: fixed; left: 50%; bottom: calc(var(--piano-h) + 50px); transform: translate(-50%, 10px);
   background: #1b1629; border: 1px solid var(--line-2); padding: 9px 16px; border-radius: 10px;

@@ -1,9 +1,12 @@
 import { Engine } from './engine.js';
 import { buildIndex, scheduleStep, stepDur } from './transport.js';
 import { voiceChain } from './voice.js';
+import { loadMulti } from './multisample.js';
+import { PRESETS } from './presets.js';
 
 // Render the whole song (one pass + tail) offline. Returns an AudioBuffer.
 export async function renderSong(project, take, sr = 44100) {
+  await Promise.all(project.tracks.map((t) => loadMulti(PRESETS[t.preset]?.multi))); // recorded choirs ready
   const slow = project.master.slow;
   const sd = stepDur(project, slow);
   const total = project.bars * 16;

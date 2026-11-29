@@ -136,9 +136,11 @@ export const PRESETS = {
     noise: { g: 0.025, a: 0.06, d: 0.25, s: 0.5, f: 2200, q: 0.8 },
   },
 
-  // ---- voices ("aa" vowels)
+  // ---- voices: real recorded choirs, then synthesised "aa" vowels
+  choirAah: { name: 'Koro (aaa)', cat: 'Koro & Opera', lvl: 0.6, multi: 'aah' },
+  choirOoh: { name: 'Koro (uuu)', cat: 'Koro & Opera', lvl: 0.35, multi: 'ooh' },
   choirF: {
-    name: 'Koro (kadın)', cat: 'Koro & Opera', lvl: 0.75,
+    name: 'Sentez koro (kadın)', cat: 'Koro & Opera', lvl: 0.75,
     osc: [{ t: 'sawtooth', uni: 5, spread: 14, width: 0.8, g: 1 }],
     flt: { f: 3200, q: 0.5 },
     formants: [[850, 6, 1], [1220, 8, 0.6], [2810, 10, 0.35]],
@@ -146,7 +148,7 @@ export const PRESETS = {
     noise: { g: 0.02, a: 0.3, d: 0.5, s: 1, f: 3000, q: 0.7 },
   },
   choirM: {
-    name: 'Koro (erkek)', cat: 'Koro & Opera', lvl: 0.68,
+    name: 'Sentez koro (erkek)', cat: 'Koro & Opera', lvl: 0.68,
     osc: [{ t: 'sawtooth', uni: 5, spread: 12, width: 0.8, g: 1 }],
     flt: { f: 2200, q: 0.5 },
     formants: [[730, 6, 1], [1090, 8, 0.6], [2440, 10, 0.3]],

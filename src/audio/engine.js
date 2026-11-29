@@ -1,5 +1,7 @@
 import { PRESETS } from './presets.js';
 import { synthVoice, sampleVoice, silentVoice } from './synth.js';
+import { loadMulti, zoneFor } from './multisample.js';
+import { clipSource } from './stretch.js';
 import { getBuffer } from './samples.js';
 import { drumHit } from './drums.js';
 import { makeIR, satCurve, noiseBuffer } from './fx.js';
@@ -69,8 +71,8 @@ export class Engine {
     // 80s gated reverb for snares/claps
     this.gateIn = c.createGain();
     const gconv = c.createConvolver(); gconv.buffer = makeIR(c, 0.42, 1, true);
-    const gOut = c.createGain(); gOut.gain.value = 0.6;
-    this.gateIn.connect(gconv).connect(gOut).connect(this.drumBus);
+    this.gateOut = c.createGain(); this.gateOut.gain.value = 0.6;
+    this.gateIn.connect(gconv).connect(this.gateOut); // into the Davul channel (see channel()), so M/S silence it too
 
     this.noise = noiseBuffer(c);
     // cosine wave for 8D orbits (sine for X, cosine for Z)
@@ -119,6 +121,7 @@ export class Engine {
     const dist = c.createGain();
     const bus = track.kind === 'drums' ? this.drumBus : track.kind === 'voice' ? this.mix : this.melodic;
     input.connect(shaper).connect(gain).connect(air).connect(shelf).connect(dist);
+    if (track.kind === 'drums') this.gateOut.connect(gain); // the gated snare reverb follows the drums' volume, mute and solo
     const room = c.createGain(), hall = c.createGain();
     gain.connect(room).connect(this.rev.room.inp);
     gain.connect(hall).connect(this.rev.hall.inp);
@@ -142,7 +145,10 @@ export class Engine {
     for (const t of tracks) {
       const ch = this.channel(t);
       const audible = !t.mute && (!anySolo || t.solo);
-      ch.gain.gain.setTargetAtTime(audible ? t.vol * t.vol * 1.3 : 0, ta, tau);
+      ch.audible = audible;
+      const lvl = audible ? t.vol * t.vol * 1.3 : 0;
+      if (!ch.set) { ch.gain.gain.value = lvl; ch.set = true; } // a new channel starts at its level, not at 1 (a muted one never blips)
+      else ch.gain.gain.setTargetAtTime(lvl, ta, tau);
       ch.input.frequency.setTargetAtTime(toneHz(t.tone), now, 0.02);
       ch.input.Q.setTargetAtTime(0.5 + (t.res || 0) * 14, now, 0.02);
       const ck = `${(t.drive || 0).toFixed(2)}|${(t.lofi || 0).toFixed(2)}`;
@@ -317,22 +323,32 @@ export class Engine {
       return sampleVoice(this.ctx, buf, midi, t, dur, vel, out, this.detune, env, { root: track.root ?? 60, oneShot: track.oneShot, loop: track.loop });
     }
     const p = PRESETS[track.preset] || PRESETS.neonLead;
+    if (p.multi) { // recorded choir: the nearest sample, pitched and looped while the note is held
+      const z = zoneFor(p.multi, midi);
+      if (!z) { loadMulti(p.multi); return silentVoice(); }
+      return sampleVoice(this.ctx, z.buf, midi, t, dur, vel * p.lvl, out, this.detune + z.corr, { atk: env.atk, rel: env.rel * 2.4 },
+        { root: z.root, loop: true, loopStart: z.loopStart, loopEnd: z.loopEnd });
+    }
     return synthVoice(this.ctx, p, midi, t, dur, vel, out, this.detune, env);
   }
 
   // One-shot of a library sound through a channel (key pads, previews).
-  playSample(track, id, t, vel = 0.9) {
+  playSample(track, id, t, vel = 0.9, offset = 0) {
     const buf = getBuffer(id);
     if (!buf) return silentVoice();
-    return sampleVoice(this.ctx, buf, 60, t, null, vel, track ? this.channel(track).input : this.mix, this.detune, { atk: 0, rel: 1 }, { root: 60, oneShot: true });
+    return sampleVoice(this.ctx, buf, 60, t, null, vel, track ? this.channel(track).input : this.mix, this.detune, { atk: offset ? 0.3 : 0, rel: 1 }, { root: 60, oneShot: true, offset });
   }
 
-  // A sample clip on the song's lanes: the sound as recorded (not pitched by key), through the
-  // Sample channel, from `offset` seconds in, cut off after `dur` seconds.
-  playClip(track, id, t, dur, offset = 0) {
-    const buf = getBuffer(id);
-    if (!buf || !track || offset >= buf.duration) return silentVoice();
-    return sampleVoice(this.ctx, buf, 60, t, dur, 0.9, this.channel(track).input, this.detune, { atk: offset ? 0.3 : 0, rel: 0.4 }, { root: 60, offset });
+  // A sound clip on the song's lanes, through the Sample channel: the sound as recorded (not
+  // pitched by key) with the clip's own speed, pitch and volume. offset: seconds into the clip
+  // (at normal speed), dur: how long it plays here, fade: gain points for its fade in / out.
+  playClip(track, c, t, dur, offset = 0, fade = null) {
+    const src = track && clipSource(c);
+    if (!src) return silentVoice();
+    const off = offset * 2 ** (src.semis / 12); // where that is in the (stretched) sound
+    if (off >= src.buf.duration) return silentVoice();
+    return sampleVoice(this.ctx, src.buf, 60 + src.semis, t, dur, 0.9 * (c.vol ?? 1), this.channel(track).input, this.detune,
+      { atk: off ? 0.3 : 0, rel: 0.4 }, { root: 60, offset: off, fade });
   }
 
   drum(track, kind, t, vel) {
@@ -345,7 +361,7 @@ export class Engine {
     } else {
       drumHit(this.ctx, this, kind, t, vel, track.kit, this.channel(track).input, this.slow, row);
     }
-    if (kind === 'kick' && this.pumpAmt > 0) this.duck(t);
+    if (kind === 'kick' && this.pumpAmt > 0 && this.channel(track).audible !== false) this.duck(t); // no pumping from a silenced kick
   }
 
   // Metronome tick (straight to the mix, no channel effects).

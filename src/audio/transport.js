@@ -55,8 +55,20 @@ export function scheduleStep(e, project, idx, step, t, sd, onVoice, join = false
     const into = (step - c.s) % c.len; // the clip repeats every `len` steps
     if (into && !join) continue;
     const left = Math.min(c.len - into, c.s + c.n - step, total - step);
-    add(e.playClip(smp, c.smp, t, left * sd, into * sd * e.slow)); // offset in the sound itself (Hız pitches it)
+    add(e.playClip(smp, c, t, left * sd, into * sd * e.slow, clipFade(project, c, step - c.s, left, t, sd)));
   }
+}
+
+// Fade in / out over the whole clip (not each repeat): gain points [time, 0..1] for the part
+// that plays from `pos` steps into the clip for `left` steps, or null without fades.
+function clipFade(project, c, pos, left, t, sd) {
+  const st = stepDur(project, 1), fi = (c.fin || 0) / st, fo = (c.fout || 0) / st;
+  if (!fi && !fo) return null;
+  const gain = (x) => Math.max(0, Math.min(1, fi ? x / fi : 1, fo ? (c.n - x) / fo : 1));
+  const xs = [pos, pos + left];
+  if (fi > pos && fi < pos + left) xs.push(fi);
+  if (c.n - fo > pos && c.n - fo < pos + left) xs.push(c.n - fo);
+  return xs.sort((a, b) => a - b).map((x, i) => [i ? t + (x - pos) * sd : t + 0.005, gain(x)]);
 }
 
 export class Transport {

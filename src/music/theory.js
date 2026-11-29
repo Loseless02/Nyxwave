@@ -98,9 +98,42 @@ export function roman(deg, ints) {
   return r;
 }
 
+// Chord types you can pick for any root (the root can be off the scale too: a black key).
+// [id, intervals, what it feels like]
+export const QUALITIES = [
+  ['maj', [0, 4, 7], 'Majör: aydınlık, mutlu'], ['min', [0, 3, 7], 'Minör: hüzünlü, karanlık'],
+  ['maj7', [0, 4, 7, 11], 'Majör 7: yumuşak, rüya gibi'], ['m7', [0, 3, 7, 10], 'Minör 7: yumuşak hüzün, lo-fi'],
+  ['7', [0, 4, 7, 10], 'Dominant 7: gerilimli, bir sonrakine çeker'], ['m9', [0, 3, 7, 10, 14], 'Minör 9: buğulu, synthwave'],
+  ['add9', [0, 4, 7, 14], 'add9: parlak, açık'], ['sus2', [0, 2, 7], 'sus2: asılı, ferah'],
+  ['sus4', [0, 5, 7], 'sus4: asılı, çözülmeyi bekler'], ['6', [0, 4, 7, 9], '6: tatlı, retro'],
+  ['dim', [0, 3, 6], 'Eksik (dim): gergin, korkutucu'], ['aug', [0, 4, 8], 'Artık (aug): gizemli, rüya'],
+  ['5', [0, 7, 12], 'Power (5): sert, rock'],
+];
+const QMAP = new Map(QUALITIES.map(([id, ints]) => [id, ints]));
+
+// A chord in the song: { deg } is a chord of the scale (follows the key and the 7th switch);
+// { r, q } is any chord: root r semitones above the key, quality q (one of QUALITIES).
 export function resolveChord(project, c) {
   if (!c) return null;
-  return diatonic(project.key, project.scale, c.deg, project.seventh);
+  if (c.r != null && QMAP.has(c.q)) {
+    const ints = QMAP.get(c.q);
+    return { root: mod12(project.key + c.r), ints, suffix: chordSuffix(ints) };
+  }
+  return diatonic(project.key, project.scale, c.deg ?? 0, project.seventh);
+}
+
+// Roman numeral of a chord, with ♭/♯ for roots off the scale (e.g. ♭VI).
+const CHROM = ['I', '♭II', 'II', '♭III', 'III', 'IV', '♯IV', 'V', '♭VI', 'VI', '♭VII', 'VII'];
+export function chordRoman(c, ch) {
+  if (!c || !ch) return '';
+  if (c.r == null) return roman(c.deg ?? 0, ch.ints);
+  const minor = ch.ints[1] === 3;
+  let r = CHROM[mod12(c.r)];
+  if (minor) r = r.toLowerCase();
+  if (c.q === 'dim') r += '°';
+  else if (c.q === 'aug') r += '+';
+  else if (ch.ints.length > 3 && c.q !== '5') r += c.q.replace(/^m(?=\d)/, '');
+  return r;
 }
 
 // Name the chord formed by a set of midi notes, e.g. "Gm/B♭". Null if unknown.

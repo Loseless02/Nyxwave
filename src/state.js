@@ -102,6 +102,7 @@ function normPart(q) {
 // repeats every `len` steps over the clip's length n). `lane` is the row they sit on; clips on
 // different lanes play together.
 export const MAX_LANES = 6;
+const num = (v, def, lo, hi) => (Number.isFinite(+v) && v !== null && v !== '' ? Math.max(lo, Math.min(hi, +v)) : def);
 function normBeats(list) {
   if (!Array.isArray(list)) return [];
   const lane = (b) => Math.max(0, Math.min(MAX_LANES - 1, Math.round(+b.lane) || 0));
@@ -113,6 +114,8 @@ function normBeats(list) {
     n: Math.max(1, Math.round(+b.n) || 16),
     len: Math.max(1, Math.round(+b.len) || 16),
     lane: lane(b),
+    vol: num(b.vol, 1, 0, 1.5), speed: num(b.speed, 1, 0.5, 2), pitch: Math.round(num(b.pitch, 0, -12, 12)),
+    fin: num(b.fin, 0, 0, 8), fout: num(b.fout, 0, 0, 8),
   } : {
     id: String(b.id || 'b' + (i + 1)),
     name: String(b.name || `Beat ${i + 1}`),
@@ -212,6 +215,11 @@ export function load() {
 }
 
 let saveTimer = 0;
+// Write a project right now (no waiting), e.g. the empty one after a full reset.
+export function saveNow(p) {
+  clearTimeout(saveTimer);
+  try { localStorage.setItem(KEY, JSON.stringify(p)); } catch { /* */ }
+}
 export function autosave(p) {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {

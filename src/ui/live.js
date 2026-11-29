@@ -29,15 +29,17 @@ export class Live {
     return out;
   }
 
+  // The notes one key plays: itself (Serbest), snapped into the scale (Gamda kal), or a chord
+  // on it (Akor): the scale's own chord on a note of the scale, a major chord (7: dominant 7)
+  // on a note outside it, so black keys play chords too.
   expand(midi) {
     const { ui, p } = this.app;
     if (ui.mode === 'free') return [midi];
-    const m = snapToScale(midi, p.key, p.scale);
-    if (ui.mode === 'scale') return [m];
+    if (ui.mode === 'scale') return [snapToScale(midi, p.key, p.scale)];
     const steps = SCALES[p.scale === 'penta' ? 'minor' : p.scale].steps;
-    const deg = steps.indexOf(mod12(m - p.key));
-    if (deg < 0) return [m];
-    return diatonic(p.key, p.scale, deg, p.seventh).ints.map((i) => m + i);
+    const deg = steps.indexOf(mod12(midi - p.key));
+    const ints = deg < 0 ? (p.seventh ? [0, 4, 7, 10] : [0, 4, 7]) : diatonic(p.key, p.scale, deg, p.seventh).ints;
+    return ints.map((i) => midi + i);
   }
 
   on(midi, src = 'k', vel = 0.85) {
