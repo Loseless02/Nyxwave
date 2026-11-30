@@ -135,6 +135,33 @@ fn discord_status(state: tauri::State<'_, discord::Discord>) -> String {
     state.status()
 }
 
+/// Window sizes are in 100% pixels. At 150-200% a laptop screen has fewer of those than the
+/// window asks for, which pushed the title bar buttons off screen. Shrink the window (and its
+/// minimum) to the work area and centre it again.
+fn fit_to_screen(w: &tauri::WebviewWindow, min_w: f64, min_h: f64) {
+    let Ok(Some(monitor)) = w.current_monitor() else { return };
+    let Ok(size) = w.outer_size() else { return };
+    let scale = monitor.scale_factor();
+    let area = monitor.work_area().size.to_logical::<f64>(scale);
+    let size = size.to_logical::<f64>(scale);
+    if size.width <= area.width && size.height <= area.height {
+        return;
+    }
+    let (fw, fh) = (size.width.min(area.width), size.height.min(area.height));
+    let _ = w.set_min_size(Some(tauri::LogicalSize::new(min_w.min(fw), min_h.min(fh))));
+    let _ = w.set_size(tauri::LogicalSize::new(fw, fh));
+    let _ = w.center();
+}
+
+/// The top bar needs 1440 CSS px. In a narrower window (a laptop at 150-200%, or a window made
+/// small) zoom the page out like Ctrl+minus instead of letting the bar push the window buttons
+/// off the side.
+fn fit_zoom(w: &tauri::WebviewWindow) {
+    let (Ok(size), Ok(scale)) = (w.inner_size(), w.scale_factor()) else { return };
+    let width = size.to_logical::<f64>(scale).width;
+    let _ = w.set_zoom((width / 1440.0).clamp(0.6, 1.0));
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(discord::Discord::start())
@@ -147,7 +174,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![save_file, open_project, discord_set, discord_status])
         .setup(|app| {
             let handle = app.handle().clone();
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Nyxwave")
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(1000.0, 620.0)
@@ -179,9 +206,16 @@ fn main() {
                     }
                 })
                 .build()?;
+            fit_to_screen(&main, 1000.0, 620.0);
+            fit_zoom(&main);
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+                if let Some(w) = window.app_handle().get_webview_window("main") {
+                    fit_zoom(&w);
+                }
+            }
             // Closing the main window quits, even if panel windows are still open.
             if window.label() == "main" && matches!(event, WindowEvent::Destroyed) {
                 window.app_handle().exit(0);
