@@ -1,4 +1,4 @@
-import { load, newProject, normalize, autosave, saveNow, History, dedupeNotes, cloneTrack, switchMode, partEnd, newBeatId, copyPattern, BAR_CHOICES, MAX_BARS, MAX_LANES } from './state.js';
+import { load, newProject, normalize, autosave, saveNow, History, dedupeNotes, cloneTrack, switchMode, partEnd, newBeatId, copyPattern, BAR_CHOICES, SONG_BAR_CHOICES, MAX_BARS, MAX_LANES, IS_MAIN, WINDOW_NO, projectStore } from './state.js';
 import { Engine, ECHO_TIMES } from './audio/engine.js';
 import { Transport, stepDur, drumAt, drumLayers } from './audio/transport.js';
 import { Voice, CHARACTERS } from './audio/voice.js';
@@ -18,6 +18,7 @@ import { library, loadLibrary, importFiles, removeSample, clearLibrary, sampleNa
 import { STARTED, clockText, syncDiscord } from './discord.js';
 import { loadMulti } from './audio/multisample.js';
 import { clipSource } from './audio/stretch.js';
+import { addBackup, listBackups, getBackup } from './backups.js';
 
 const $ = (s) => document.querySelector(s);
 function h(tag, props = {}, ...kids) {
@@ -36,7 +37,7 @@ function h(tag, props = {}, ...kids) {
 const TAURI = window.__TAURI__;
 const ICON = {
   play: '<svg viewBox="0 0 16 16"><path d="M4.5 2.5v11l9-5.5z"/></svg>',
-  stop: '<svg viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg>',
+  pause: '<svg viewBox="0 0 16 16"><rect x="3.5" y="2.5" width="3.2" height="11" rx="1"/><rect x="9.3" y="2.5" width="3.2" height="11" rx="1"/></svg>',
   cue: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8h10M8.5 3.8 12.7 8l-4.2 4.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 
@@ -46,7 +47,7 @@ const app = {
   p: load(),
   settings,
   // cue: channel ids waiting to come in / drop out at the next chord (the → button)
-  ui: { active: 'lead', mode: 'scale', octave: 4, drawLen: 2, selSet: new Set(), cursor: 0, style: 'drive', withSong: true, drumRow: 'kick', fxOpen: false, beat: null, cue: new Set() },
+  ui: { active: 'lead', mode: 'scale', octave: 4, drawLen: 2, selSet: new Set(), cursor: 0, style: 'drive', withSong: true, drumRow: 'kick', fxOpen: false, beat: null, beatSet: new Set(), cue: new Set() },
   rec: { on: false, a: 0, b: 32 },
   hist: new History(), // undo for the mode you're in (Melodi / Şarkı)
   histOther: new History(), // and for the other one
@@ -59,7 +60,15 @@ const app = {
   midiName: (m) => midiName(m, prefersFlat(app.p.key, app.p.scale)),
 };
 window.nyx = app; // handy for debugging in devtools
+if (!IS_MAIN) { // tell the windows apart: "Nyxwave 2" in the title bar and on the taskbar
+  document.title = `Nyxwave ${WINDOW_NO}`;
+  const brand = document.querySelector('.brand');
+  brand.classList.add('second');
+  brand.querySelector('span').textContent = `Nyxwave ${WINDOW_NO}`;
+}
 setTimeout(() => { loadMulti('aah'); loadMulti('ooh'); }, 1200); // the recorded choirs (under 1 MB), ready before the first note
+if (IS_MAIN) setTimeout(() => addBackup(app.p, 'Açılışta'), 1500); // how the last session ended
+setInterval(() => addBackup(app.p, IS_MAIN ? 'Çalışırken' : `Çalışırken (pencere ${WINDOW_NO})`), 5 * 60 * 1000);
 
 app.ensureAudio = () => {
   if (!app.engine) {
@@ -167,7 +176,7 @@ const settingsDlg = new Settings(app, {
   layout,
   layoutMap: () => layoutMap,
   onChange: () => { saveUi(); applyView(); buildPiano(); },
-  onDiscord: () => { saveUi(); syncDiscord(app); },
+  onDiscord: () => { saveUi(); if (IS_MAIN) syncDiscord(app); },
 });
 app.refreshKeys = () => buildPiano();
 
@@ -179,7 +188,7 @@ const showClock = () => {
   if (settings.clock) c.lastElementChild.textContent = clockText(Date.now() - STARTED);
 };
 showClock();
-setInterval(() => { showClock(); syncDiscord(app); }, 1000);
+setInterval(() => { showClock(); if (IS_MAIN) syncDiscord(app); }, 1000);
 
 // ---------------------------------------------------------------- helpers
 let toastTimer = 0;
@@ -218,15 +227,30 @@ function stopRecIfAny() { if (app.voice?.recording) finishRec(); }
 // ---------------------------------------------------------------- header
 function renderPlay() {
   const on = app.transport?.playing;
-  $('#play').innerHTML = on ? ICON.stop : ICON.play;
-  $('#play').setAttribute('aria-label', on ? 'Durdur (Boşluk)' : 'Çal (Boşluk)');
+  $('#play').innerHTML = on ? ICON.pause : ICON.play;
+  $('#play').setAttribute('aria-label', on ? 'Duraklat (Boşluk)' : 'Çal (Boşluk)');
   $('#play').classList.toggle('on', !!on);
 }
+// Play from the start point; pause leaves the start point where the playhead stopped, so the
+// next press carries on from there.
 function togglePlay() {
   app.ensureAudio();
   if (app.voice.recording) { finishRec(); return; }
-  if (app.transport.playing) app.transport.stop();
-  else app.transport.play(roll.cursor); // from the start point on the ruler
+  if (app.transport.playing) {
+    const pos = app.transport.position(), total = app.p.bars * 16;
+    app.transport.stop();
+    if (pos != null) app.ui.cursor = Math.floor(pos) % total;
+  } else app.transport.play(roll.cursor);
+  renderPlay();
+  roll.dirty = true;
+}
+// ■: stop and go back to the very beginning.
+function stopToStart() {
+  app.ensureAudio();
+  if (app.voice.recording) finishRec();
+  app.transport.stop();
+  app.ui.cursor = 0;
+  roll.reveal(0, 16);
   renderPlay();
   roll.dirty = true;
 }
@@ -244,10 +268,11 @@ function renderHeader() {
 }
 // Song length. A beat pulled past the end grows the song to any length, so that one shows too.
 function renderBars() {
-  const n = app.p.bars, list = [...new Set([...BAR_CHOICES, n])].sort((a, b) => a - b), fit = contentBars();
+  const song = app.p.mode === 'song', n = app.p.bars, fit = contentBars();
+  const list = [...new Set([...BAR_CHOICES, ...(song ? SONG_BAR_CHOICES : []), n])].sort((a, b) => a - b);
   $('#bars').replaceChildren(...list.map((v) => h('option', { value: v, selected: v === n }, `${v} ölçü`)),
-    ...(app.p.mode === 'song' && fit && fit !== n ? [h('option', { value: 'fit' }, `Bittiği yerde bitir (${fit} ölçü)`)] : []));
-  $('#bars').title = app.p.mode === 'song' ? 'Şarkının uzunluğu (en çok 64 ölçü)' : 'Döngünün uzunluğu: Melodi modunda bu kadar ölçü tekrar eder';
+    ...(song && fit && fit !== n ? [h('option', { value: 'fit' }, `Bittiği yerde bitir (${fit} ölçü)`)] : []));
+  $('#bars').title = song ? `Şarkının uzunluğu (en çok ${MAX_BARS} ölçü; beat ya da tekrar sona taşarsa kendisi uzar)` : 'Döngünün uzunluğu: Melodi modunda bu kadar ölçü tekrar eder';
 }
 
 // ---- undo / redo buttons ----
@@ -259,7 +284,7 @@ $('#undo').onclick = () => undoRedo(false);
 $('#redo').onclick = () => undoRedo(true);
 
 // ---- Melodi / Şarkı ----
-// Melodi: make loops, everything repeats. Şarkı: notes run in order up to 64 bars and drums
+// Melodi: make loops, everything repeats. Şarkı: notes run in order up to MAX_BARS and drums
 // come from beat clips. The two keep their own notes, chords, length and undo; switching stops playback.
 function renderModes() {
   for (const b of document.querySelectorAll('#modes [role=tab]')) {
@@ -280,7 +305,7 @@ function setMode(m) {
   app.ui.cursor = switchMode(app.p, app.ui.cursor);
   [app.hist, app.histOther] = [app.histOther, app.hist];
   app.ui.selSet.clear();
-  app.ui.beat = null;
+  app.ui.beat = null; app.ui.beatSet = new Set();
   app.transport?.invalidate();
   autosave(app.p);
   renderHeader(); renderTracks(); renderDrums(); renderIdeas(); renderMic(); renderLoop();
@@ -368,6 +393,7 @@ function confirmPop(x, y, title, text, okLabel, onOk) {
 $('#tosong').onclick = () => sendToSong(true);
 
 $('#play').onclick = togglePlay;
+$('#stop').onclick = stopToStart;
 
 // ---- loop recording, like a MIDI keyboard recorder ----
 // Count-in, then a short loop keeps repeating; whatever you play is written in and
@@ -477,9 +503,22 @@ $('#filebtn').onclick = (e) => {
     ['Farklı kaydet… · Ctrl+Shift+S', () => saveProject(true)],
     ['Proje aç (.nyx)… · Ctrl+O', openProject],
     ['WAV olarak dışa aktar… · Ctrl+E', exportWav], ['Yeni proje…', () => confirmNew(r.left, r.bottom)],
-    ['Her şeyi sıfırla (ilk açılış gibi)…', () => confirmReset(r.left, r.bottom)],
-  ]);
+    ['Yeni pencere (başka bir proje aç, yan yana dinle)', newWindow],
+    ['Son oturumları kurtar…', () => openBackups(r.left, r.bottom)],
+    [`Otomatik kayıt: ${settings.autoFile !== false ? 'açık' : 'kapalı'} (değiştirmek için tıkla)`, () => {
+      settings.autoFile = settings.autoFile === false; saveUi();
+      toast(settings.autoFile ? 'Otomatik kayıt açık: proje dosyası birkaç dakikada bir kendiliğinden kaydedilir' : 'Otomatik kayıt kapalı: kapatırken kaydetmediysen sorarım');
+    }],
+    IS_MAIN && ['Her şeyi sıfırla (ilk açılış gibi)…', () => confirmReset(r.left, r.bottom)],
+  ].filter(Boolean));
 };
+// A second Nyxwave window with its own project, transport and sound, e.g. to compare two songs.
+// It keeps its project only while open (sessionStorage); the main window's autosave is untouched.
+let browserWins = 1;
+function newWindow() {
+  if (TAURI?.core) TAURI.core.invoke('new_window').catch((e) => toast('Yeni pencere açılamadı: ' + e));
+  else window.open(location.pathname + '?w=' + ++browserWins, '_blank');
+}
 $('#settingsbtn').onclick = () => settingsDlg.show('keys');
 $('#keysbtn').onclick = () => settingsDlg.show('keys');
 
@@ -497,6 +536,38 @@ function openMenu(x, y, items) {
 // window controls (Tauri only)
 const win = TAURI?.window?.getCurrentWindow?.();
 if (!win) $('#win').hidden = true;
+// Closing: with Otomatik kayıt on, the last changes go into the project file first; with it
+// off, unsaved changes ask what to do (when it was last saved, save / close anyway / stay).
+let quitting = false;
+const quit = () => { quitting = true; win.destroy(); };
+win?.onCloseRequested?.(async (ev) => {
+  if (quitting || projSnap() === savedSnap) return;
+  ev.preventDefault();
+  // A second window's project lives only while it is open, so without a file always ask.
+  if (settings.autoFile !== false && (projectFile || IS_MAIN)) {
+    if (projectFile) { app.transport?.stop(); await autoSaveFile(true); }
+    quit();
+    return;
+  }
+  askClose();
+});
+function askClose() {
+  const when = !IS_MAIN && !projectFile ? 'Bu pencere kapanınca projesi gider (dosyaya kaydedilmedi).' : lastSavedAt ? `En son ${fmtWhen(lastSavedAt)}'de ${baseName(projectFile)} dosyasına kaydedildi.` : projectFile ? `${baseName(projectFile)} bu oturumda hiç kaydedilmedi.` : 'Bu proje henüz bir dosyaya kaydedilmedi.';
+  const pop = $('#popover');
+  pop.removeAttribute('role');
+  pop.replaceChildren(h('div', { class: 'confirm' },
+    h('b', {}, 'Kaydedilmemiş değişiklikler var'),
+    h('p', {}, IS_MAIN ? `${when} Otomatik kayıt kapalı. Kaydetmeden kapatırsan son hâli Nyxwave'i açınca yine burada olur, ama dosyaya yazılmaz.`
+      : `${when} Kaydetmeden kapatırsan bu penceredeki değişiklikler gider (Dosya › Son oturumları kurtar'da 5 dakikalık yedekler kalır).`),
+    h('div', { class: 'row' },
+      h('button', { class: 'btn accent', onclick: async () => { closePop(); await saveProject(false); if (projSnap() === savedSnap) quit(); } }, 'Kaydet ve kapat'),
+      h('button', { class: 'btn danger', onclick: quit }, 'Kaydetmeden kapat'),
+      h('button', { class: 'btn', onclick: closePop }, 'Vazgeç'))));
+  pop.hidden = false;
+  pop.style.left = Math.max(8, innerWidth / 2 - pop.offsetWidth / 2) + 'px';
+  pop.style.top = '120px';
+  pop.querySelector('.btn').focus();
+}
 $('#win').onclick = (e) => {
   const b = e.target.closest('button');
   if (!b || !win) return;
@@ -529,7 +600,7 @@ app.selectTrack = selectTrack;
 function trackFilled(t) {
   if (t.kind === 'synth') return t.notes.length > 0 || (t.id === 'smp' && app.p.mode === 'song' && app.p.beats.some((b) => b.smp));
   if (t.kind === 'voice') return !!app.voice?.take;
-  const pats = app.p.mode === 'song' ? app.p.beats.filter((b) => b.pat).map((b) => b.pat) : [t.pattern];
+  const pats = app.p.mode === 'song' ? app.p.beats.flatMap((b) => (b.pat ? [b.pat] : b.merged ? b.merged.parts.map((pt) => pt.pat) : [])) : [t.pattern];
   return pats.some((pat) => pat && Object.values(pat).some((row) => row?.some?.(Boolean)));
 }
 const FILLED_SVG = '<svg viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="2" width="6" height="2" rx="1"/><rect x="4" y="5" width="7" height="2" rx="1"/><rect x="2" y="8" width="5" height="2" rx="1"/></svg>';
@@ -599,7 +670,10 @@ function openTrackMenu(t, x, y) {
   const items = [['Adını değiştir', () => renameTrack(t)]];
   if (t.kind === 'synth') {
     items.push(['Çoğalt (notalarıyla birlikte)', () => addTrack(t, true)], ['Altına boş kanal ekle (aynı ses)', () => addTrack(t, false)]);
-    if (t.base) items.push(['Kanalı sil', () => removeTrack(t)]);
+    if (t.id !== 'smp' && app.p.tracks.filter((x) => x.kind === 'synth' && x.id !== 'smp').length > 1) {
+      items.push(['Kanalı ve notalarını sil…', () => confirmPop(x, y, `${t.name} silinsin mi?`,
+        `Kanal ve iki moddaki bütün notaları silinir. Ctrl+Z bu moddakini geri getirir; hepsi için Dosya › Son oturumları kurtar.`, 'Kanalı sil', () => removeTrack(t))]);
+    }
   }
   openMenu(x, y, items);
 }
@@ -634,12 +708,15 @@ function addTrack(src, withNotes) {
   toast(`${t.name} eklendi${withNotes ? ': aynı ses ve notalar' : ': aynı ses, boş'}. Sesini Ses & Efekt'ten değiştirebilirsin.`);
 }
 function removeTrack(t) {
+  addBackup(app.p, `${t.name} silinmeden önce`);
   app.beginEdit();
   app.p.tracks = app.p.tracks.filter((x) => x !== t);
+  if (app.p.other?.notes) delete app.p.other.notes[t.id]; // its notes in the other mode go too
+  if (!t.base) app.p.removed = [...new Set([...(app.p.removed || []), t.id])]; // a built-in one stays gone after reopening
   if (app.ui.active === t.id) app.ui.active = null;
   app.applyMix();
   app.changed();
-  selectTrack(t.base);
+  selectTrack((t.base && app.p.tracks.some((x) => x.id === t.base) ? t.base : app.p.tracks.find((x) => x.kind === 'synth')?.id) || app.p.tracks[0].id);
   scene?.render();
   toast(`${t.name} silindi · Ctrl+Z geri alır`);
 }
@@ -739,6 +816,14 @@ const flipSetting = (k) => () => { settings[k] = !settings[k]; saveUi(); applyVi
 $('#follow').onclick = flipSetting('follow');
 $('#snap').onclick = flipSetting('snap');
 $('#fit').onclick = () => roll.fitAll();
+// Horizontal zoom slider: left = the whole song on screen, right = closest (log scale).
+{
+  const el = $('#hzoom'), MAXP = 200;
+  const toV = () => Math.round(1000 * Math.log(roll.pps / roll.minPps) / Math.log(MAXP / roll.minPps));
+  let own = false; // the slider itself moved it: don't round its position back
+  roll.onZoom = () => { if (!own) el.value = toV(); own = false; };
+  el.oninput = () => { own = true; roll.zoomX(roll.minPps * (MAXP / roll.minPps) ** (el.value / 1000) / roll.pps); };
+}
 const setOct = (d) => { app.ui.octave = Math.max(1, Math.min(6, app.ui.octave + d)); renderTools(); buildPiano(); };
 $('#octdn').onclick = () => setOct(-1);
 $('#octup').onclick = () => setOct(1);
@@ -1011,7 +1096,7 @@ function playChord(c, dur = 0.9) {
   const ch = resolveChord(app.p, c);
   if (!ch) return;
   for (const v of chordVoices) v.kill();
-  const pad = app.p.tracks.find((t) => t.id === 'pad'), now = app.engine.ctx.currentTime;
+  const pad = app.p.tracks.find((t) => t.id === 'pad') || app.p.tracks.find((t) => t.kind === 'synth'), now = app.engine.ctx.currentTime;
   chordVoices = ch.ints.map((i) => app.engine.playNote(pad, 57 + mod12(ch.root - 9) + i, now, dur, 0.7));
 }
 
@@ -1031,8 +1116,12 @@ function renderDrums() {
   drumNames = {};
   drumNow = -1;
   if (!tg) { // Şarkı mode with no beat clip picked
+    const mb = app.p.mode === 'song' && app.p.beats.find((x) => x.id === app.ui.beat && x.merged);
+    const many = app.ui.beatSet.size > 1;
     B.drums.replaceChildren(
-      h('p', { class: 'note' }, 'Şarkıda davul, nota alanının üstündeki beat şeridindeki çubuklardan çalar. Düzenlemek için bir beat\'e tıkla.'),
+      h('p', { class: 'note' }, mb ? `${mb.name}: ${mb.merged.parts.length} beat tek klipte. Burada düzenlemek için şeritte sağ tık › Ayır; hepsi eski yerine döner.`
+        : many ? `${app.ui.beatSet.size} klip seçili: birini sürükle, hepsi birlikte taşınır; ucundan çek, hepsi uzar. Ctrl+C / Ctrl+V: kopyala, yapıştır · Ctrl+D: çoğalt. Sağ tık: birleştir ya da sil.`
+          : 'Şarkıda davul, nota alanının üstündeki beat şeridindeki çubuklardan çalar. Düzenlemek için bir beat\'e tıkla.'),
       h('div', { class: 'row' },
         h('button', { class: 'btn accent', onclick: () => addBeat(dr.pattern, null) }, "Melodi'deki beat'i ekle"),
         h('button', { class: 'btn', onclick: () => addBeat(null, null) }, 'Boş beat ekle')),
@@ -1107,17 +1196,77 @@ app.drumFlash = (row) => {
 
 // ---- beat clips (Şarkı mode) ----
 function selectBeat(id) {
-  if (app.ui.beat === id) return;
+  if (app.ui.beat === id && app.ui.beatSet.size === (id ? 1 : 0)) return;
   app.ui.beat = id;
+  app.ui.beatSet = new Set(id ? [id] : []);
   const b = id && app.p.beats.find((x) => x.id === id);
-  if (b?.pat) layout.open('drums');
+  if (b?.pat || b?.merged) layout.open('drums');
   if (b?.smp) layout.open('sounds');
   renderDrums();
   renderSounds();
   roll.dirty = true;
 }
 app.selectBeat = selectBeat;
-// A beat running past the end makes the song longer (up to 64 bars).
+// Several clips selected (Ctrl+click, box on the lanes): the panels show one only when it's alone.
+app.setBeatSel = (ids) => {
+  const same = ids.size === app.ui.beatSet.size && [...ids].every((id) => app.ui.beatSet.has(id));
+  if (same) return;
+  app.ui.beatSet = new Set(ids);
+  app.ui.beat = ids.size === 1 ? [...ids][0] : null;
+  renderDrums(); renderSounds();
+  roll.dirty = true;
+};
+app.toggleBeat = (id) => {
+  const s = new Set(app.ui.beatSet);
+  if (s.has(id)) s.delete(id); else s.add(id);
+  app.setBeatSel(s);
+};
+const selectedBeats = () => app.p.beats.filter((b) => app.ui.beatSet.has(b.id));
+function removeBeats(list) {
+  if (list.length === 1) { removeBeat(list[0]); return; }
+  app.beginEdit();
+  const gone = new Set(list);
+  app.p.beats = app.p.beats.filter((x) => !gone.has(x));
+  app.ui.beat = null; app.ui.beatSet = new Set();
+  app.changed(); renderDrums(); renderSounds();
+  toast(`${list.length} klip silindi · Ctrl+Z geri alır`);
+}
+// "Birleştir": the selected beats become one clip on one lane (their sound doesn't change).
+// It can't be edited in the Davul panel; "Ayır" brings them back as they were, where they were.
+function mergeBeats(list) {
+  const bs = list.filter((b) => b.pat || b.merged);
+  if (bs.length < 2) return;
+  const p = app.p, s0 = Math.min(...bs.map((b) => b.s)), lane0 = Math.min(...bs.map((b) => b.lane));
+  const end = Math.max(...bs.map((b) => b.s + b.n));
+  const parts = bs.flatMap((b) => (b.merged
+    ? b.merged.parts.map((pt) => ({ ...pt, o: b.s - s0 + pt.o, lane: b.lane - lane0 + pt.lane }))
+    : [{ id: b.id, name: b.name, o: b.s - s0, lane: b.lane - lane0, n: b.n, pat: b.pat }]));
+  app.beginEdit();
+  const gone = new Set(bs);
+  p.beats = p.beats.filter((x) => !gone.has(x));
+  const c = { id: newBeatId(p.beats), name: 'Birleşik', s: s0, n: end - s0, lane: lane0, merged: { span: end - s0, parts } };
+  p.beats.push(c);
+  app.ui.beat = null; app.ui.beatSet = new Set();
+  selectBeat(c.id);
+  app.changed(); renderTracks();
+  toast(`${parts.length} beat tek klip oldu · Davul panelinde düzenlemek için sağ tık › Ayır`);
+}
+function splitBeat(c) {
+  const p = app.p;
+  app.beginEdit();
+  p.beats = p.beats.filter((x) => x !== c);
+  const ids = [];
+  for (const pt of c.merged.parts) {
+    const id = pt.id && !p.beats.some((x) => x.id === pt.id) ? pt.id : newBeatId(p.beats);
+    p.beats.push({ id, name: pt.name, s: c.s + pt.o, n: pt.n, lane: Math.min(MAX_LANES - 1, c.lane + pt.lane), pat: pt.pat });
+    ids.push(id);
+  }
+  app.ui.beat = null; app.ui.beatSet = new Set();
+  app.setBeatSel(new Set(ids));
+  app.beatsChanged();
+  toast(`${ids.length} beat eski yerlerine döndü · birine tıkla: Davul panelinde düzenle`);
+}
+// A beat running past the end makes the song longer (up to MAX_BARS).
 app.beatsChanged = () => {
   const p = app.p, need = Math.ceil(p.beats.reduce((e, b) => Math.max(e, b.s + b.n), 0) / 16);
   if (need > p.bars) {
@@ -1139,7 +1288,7 @@ function addBeat(src, at, n = null, lane = 0) {
   const b = { id: newBeatId(p.beats), s, n: Math.min(len, max - s), lane, pat: copyPattern(src || {}) };
   b.name = 'Beat ' + b.id.slice(1);
   p.beats.push(b);
-  app.ui.beat = null;
+  app.ui.beat = null; app.ui.beatSet = new Set();
   selectBeat(b.id);
   app.beatsChanged();
   toast(`${b.name}: ${s / 16 + 1}. ölçü. Sürükle: taşı · ucundan çek: tekrarlayarak uzat`);
@@ -1148,6 +1297,7 @@ function removeBeat(b) {
   app.beginEdit();
   app.p.beats = app.p.beats.filter((x) => x !== b);
   if (app.ui.beat === b.id) app.ui.beat = null;
+  app.ui.beatSet.delete(b.id);
   app.changed();
   renderDrums();
   toast(`${b.name} silindi · Ctrl+Z geri alır`);
@@ -1167,7 +1317,7 @@ function addClip(id, at, lane = 0, n = null, from = null) {
   app.beginEdit();
   const b = { id: newBeatId(p.beats), name: sampleName(id), smp: id, s, n: Math.min(n ?? len, max - s), len, lane, ...set };
   p.beats.push(b);
-  app.ui.beat = null;
+  app.ui.beat = null; app.ui.beatSet = new Set();
   selectBeat(b.id);
   app.beatsChanged();
   renderTracks();
@@ -1178,6 +1328,7 @@ function openBeatMenu(b, x, y, step, lane = 0) {
   if (!b) {
     const sounds = [...library.values()];
     openMenu(x, y, [
+      ...(beatClip ? [[`Yapıştır (${beatClip.parts.length} klip) · Ctrl+V`, () => pasteBeats(step, lane)]] : []),
       ["Melodi'deki beat'i buraya koy", () => addBeat(dr.pattern, step, null, lane)],
       ['Boş beat koy', () => addBeat(null, step, null, lane)],
       ...sounds.map((sm) => [`Ses koy: ${sm.name}`, () => addClip(sm.id, step, lane)]),
@@ -1185,16 +1336,82 @@ function openBeatMenu(b, x, y, step, lane = 0) {
     ]);
     return;
   }
+  const many = app.ui.beatSet.has(b.id) && app.ui.beatSet.size > 1;
+  if (many) {
+    const list = selectedBeats(), beats = list.filter((x) => x.pat || x.merged).length;
+    openMenu(x, y, [
+      [`Kopyala (${list.length} klip) · Ctrl+C`, () => copyBeats(list)],
+      ['Çoğalt (hemen sağına) · Ctrl+D', () => duplicateBeats(list)],
+      ...(beats >= 2 ? [[`Birleştir (${beats} beat tek klip olur)`, () => mergeBeats(list)]] : []),
+      [`Seçilenleri sil (${list.length})`, () => removeBeats(list)],
+    ]);
+    return;
+  }
   selectBeat(b.id);
   const below = Math.min(MAX_LANES - 1, b.lane + 1);
-  const dup = (s, lane2) => (b.smp ? addClip(b.smp, s, lane2, b.n, b) : addBeat(b.pat, s, b.n, lane2));
+  const dup = (s, lane2) => {
+    if (b.smp) { addClip(b.smp, s, lane2, b.n, b); return; }
+    if (b.pat) { addBeat(b.pat, s, b.n, lane2); return; }
+    app.beginEdit(); // a merged clip: an exact copy
+    const c = { ...structuredClone(b), id: newBeatId(app.p.beats), s: Math.min(s, MAX_BARS * 16 - 16), lane: lane2 };
+    app.p.beats.push(c); app.ui.beat = null; app.ui.beatSet = new Set(); selectBeat(c.id); app.beatsChanged();
+  };
   openMenu(x, y, [
-    ['Çoğalt (hemen sağına)', () => dup(b.s + b.n, b.lane)],
+    ...(b.merged ? [[`Ayır (${b.merged.parts.length} beat eski yerine döner)`, () => splitBeat(b)]] : []),
+    ['Kopyala · Ctrl+C', () => copyBeats([b])],
+    ['Çoğalt (hemen sağına) · Ctrl+D', () => dup(b.s + b.n, b.lane)],
     ...(below !== b.lane ? [['Çoğalt (alt satıra, aynı yere)', () => dup(b.s, below)]] : []),
     ['Sil', () => removeBeat(b)],
   ]);
 }
 app.openBeatMenu = openBeatMenu;
+
+// Clips on the lanes: Ctrl+C copies the selected ones, Ctrl+V lays them down under the mouse
+// (else at the start point, on their own lanes), Ctrl+D puts a copy right after them. They keep
+// their spacing, lanes, pattern and sound settings; the copy becomes the selection.
+let beatClip = null, lastCopy = 'notes';
+const clipSnap = (part) => (part.every((c) => c.smp) ? 4 : 16);
+function partOfBeats(list) {
+  const s0 = Math.min(...list.map((b) => b.s)), lane0 = Math.min(...list.map((b) => b.lane));
+  return { s0, lane0, end: Math.max(...list.map((b) => b.s + b.n)), parts: list.map((b) => ({ ...structuredClone(b), s: b.s - s0, lane: b.lane - lane0 })) };
+}
+function copyBeats(list = selectedBeats()) {
+  if (!list.length) return;
+  beatClip = partOfBeats(list);
+  lastCopy = 'beats';
+  toast(`${list.length} klip kopyalandı · Ctrl+V: farenin olduğu şeride yapıştır`);
+}
+function placeBeats(parts, at, lane) {
+  const p = app.p, max = MAX_BARS * 16;
+  if (at >= max) { toast(`Şarkı en çok ${MAX_BARS} ölçü olabilir`); return; }
+  app.beginEdit();
+  const ids = new Set();
+  for (const c of parts) {
+    const s = at + c.s;
+    if (s >= max) continue;
+    const id = newBeatId(p.beats);
+    const b = { ...structuredClone(c), id, s, n: Math.min(c.n, max - s), lane: Math.min(MAX_LANES - 1, lane + c.lane) };
+    if (b.pat && /^Beat \d+$/.test(b.name || '')) b.name = 'Beat ' + id.slice(1);
+    p.beats.push(b);
+    ids.add(id);
+  }
+  app.ui.beat = null; app.ui.beatSet = new Set();
+  app.setBeatSel(ids);
+  app.beatsChanged();
+  renderTracks();
+  toast(`${ids.size} klip yapıştırıldı · Ctrl+Z geri alır`);
+}
+function pasteBeats(at = null, lane = null) {
+  if (!beatClip) { toast('Önce klipleri seç ve Ctrl+C ile kopyala'); return; }
+  const spot = at == null ? roll.laneSpot() : null, q = clipSnap(beatClip.parts);
+  if (at == null) at = spot ? Math.floor(spot.step / q) * q : Math.floor(roll.cursor / 16) * 16;
+  placeBeats(beatClip.parts, at, lane ?? spot?.lane ?? beatClip.lane0);
+}
+function duplicateBeats(list = selectedBeats()) {
+  if (!list.length) return;
+  const part = partOfBeats(list);
+  placeBeats(part.parts, part.end, part.lane0);
+}
 
 let drumNow = -1;
 // Light up the step that's playing, if it's the pattern shown in the panel.
@@ -1435,12 +1652,12 @@ function renderSounds() {
       return prev.id === s.id ? [row, previewWave(s)] : row;
     }).flat())
     : h('p', { class: 'note' }, 'Henüz ses yok. WAV, MP3, OGG, FLAC… her şey olur: sample, vokal parçası, efekt, kayıt. Yükledikten sonra Sample kanalında klavyeyle çalabilir, bir davul sesinin yerine koyabilir ya da bir tuşa atayabilirsin.');
-  B.sounds.replaceChildren(
+  B.sounds.replaceChildren(...[
     clipBox(),
     h('div', { class: 'row', style: 'margin-top:4px' },
       h('button', { class: 'btn accent', onclick: pickAudioFiles }, 'Ses yükle…'),
       h('span', { class: 'note', style: 'margin:0;flex:1' }, items.length ? 'Şarkı modunda bir sesi tutup şeride sürükle: klip olur' : 'ya da dosyaları pencereye sürükle')),
-    list);
+    list].filter(Boolean));
   if (!library.has(prev.id)) prev.cv = null;
   syncPreviewButtons();
   requestAnimationFrame(() => drawPreviewWave(previewPos()));
@@ -1751,11 +1968,24 @@ function usedSamples(p) {
 // The project file you opened or last saved: "Kaydet" writes back to it, "Farklı kaydet" asks.
 // Remembered across restarts, since the autosave brings that same project back.
 const FILE_KEY = 'nyxwave.file';
-let projectFile = null;
-try { projectFile = localStorage.getItem(FILE_KEY); } catch { /* storage blocked */ }
+let projectFile = null, lastSavedAt = null;
+try { projectFile = projectStore().getItem(FILE_KEY); } catch { /* storage blocked */ }
 function setProjectFile(path) {
+  if ((path || null) !== projectFile) lastSavedAt = null;
   projectFile = path || null;
-  try { if (projectFile) localStorage.setItem(FILE_KEY, projectFile); else localStorage.removeItem(FILE_KEY); } catch { /* */ }
+  try { if (projectFile) projectStore().setItem(FILE_KEY, projectFile); else projectStore().removeItem(FILE_KEY); } catch { /* */ }
+  renderSaved();
+}
+// Status bar: which file Kaydet and auto-save write to (none: the next Kaydet asks where).
+function renderSaved() {
+  const el = $('#saved'), t = lastSavedAt && new Date(lastSavedAt);
+  el.hidden = false;
+  el.classList.toggle('nofile', !projectFile);
+  el.lastChild.textContent = !projectFile ? 'dosyaya bağlı değil'
+    : baseName(projectFile) + (t ? ` · kaydedildi ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}` : '');
+  el.title = projectFile
+    ? `Kaydet ve otomatik kayıt bu dosyaya yazar:\n${projectFile}`
+    : 'Bu proje bir dosyaya bağlı değil: otomatik kayıt dosyaya yazmaz, Kaydet nereye kaydedeceğini sorar.';
 }
 const baseName = (path) => path.split(/[\\/]/).pop();
 app.projectName = () => (projectFile ? baseName(projectFile).replace(/\.nyx$/i, '') : null);
@@ -1777,13 +2007,12 @@ let savedSnap = null, autoBusy = false, lastAuto = Date.now();
 const projSnap = () => JSON.stringify(app.p) + (app.voice?.take ? '|take' + app.voice.take.buf.length : '');
 function markSaved(snap) { // snap: the state that went into the file
   savedSnap = snap;
-  const el = $('#saved'), t = new Date();
-  el.hidden = false;
-  el.lastChild.textContent = `kaydedildi ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+  lastSavedAt = Date.now();
+  renderSaved();
 }
-async function autoSaveFile() {
-  if (!TAURI?.core || !projectFile || autoBusy || Date.now() - lastAuto < 120000) return;
-  if (app.transport?.playing || app.rec?.on || app.voice?.recording) return;
+async function autoSaveFile(now = false) {
+  if (!TAURI?.core || !projectFile || autoBusy || (!now && (settings.autoFile === false || Date.now() - lastAuto < 120000))) return;
+  if (!now && (app.transport?.playing || app.rec?.on || app.voice?.recording)) return;
   const snap = projSnap();
   if (snap === savedSnap) return;
   autoBusy = true;
@@ -1794,6 +2023,7 @@ async function autoSaveFile() {
   } catch (err) { console.error(err); } finally { autoBusy = false; lastAuto = Date.now(); }
 }
 savedSnap = projSnap();
+renderSaved();
 setInterval(autoSaveFile, 15000);
 async function saveProject(as = false) {
   toast('Proje hazırlanıyor…');
@@ -1821,6 +2051,7 @@ async function openProject() {
     }
     if (!text) return;
     const raw = JSON.parse(text);
+    addBackup(app.p, 'Dosya açılmadan önce');
     const files = raw.files || {};
     delete raw.files; // packed audio never goes into the autosave
     let missing = 0;
@@ -1838,7 +2069,7 @@ async function openProject() {
     if (app.p.mode !== prevMode) [app.hist, app.histOther] = [app.histOther, app.hist];
     if (app.voice) { app.voice.stopPlayback(); app.voice.take = take; }
     app.ui.selSet.clear();
-    app.ui.beat = null;
+    app.ui.beat = null; app.ui.beatSet = new Set();
     app.ui.cursor = files.ui?.cursor || 0;
     if (files.ui?.active && app.p.tracks.some((t) => t.id === files.ui.active)) app.ui.active = files.ui.active;
     autosave(app.p);
@@ -1854,6 +2085,7 @@ async function openProject() {
 // song (notes, chords, beats). The other mode, channels, sounds and the vocal take stay.
 function clearMode() {
   const p = app.p, song = p.mode === 'song';
+  addBackup(p, song ? 'Şarkı boşaltılmadan önce' : 'Melodi boşaltılmadan önce');
   app.transport?.stop();
   app.beginEdit();
   for (const t of p.tracks) if (t.kind === 'synth') t.notes = [];
@@ -1862,13 +2094,17 @@ function clearMode() {
   if (song) p.beats = [];
   else { const dr = p.tracks.find((t) => t.kind === 'drums'); if (dr) for (const row of Object.values(dr.pattern)) row.fill(0); }
   app.ui.selSet.clear();
-  app.ui.beat = null;
+  app.ui.beat = null; app.ui.beatSet = new Set();
   app.ui.cursor = 0;
+  // Emptying a mode is starting something new: it must never be saved over the file it came
+  // from (that is how a whole song got lost). The next Kaydet asks where.
+  const was = projectFile && baseName(projectFile);
+  setProjectFile(null);
   autosave(p);
   applyAll();
   roll.fitAll();
-  toast(song ? 'Şarkı boşaltıldı · Melodi modundaki döngün duruyor · Ctrl+Z geri alır'
-    : 'Melodi boşaltıldı · şarkın duruyor · Ctrl+Z geri alır');
+  const off = was ? ` · artık ${was} dosyasına yazılmıyor, Ctrl+S yeni dosya sorar` : '';
+  toast((song ? 'Şarkı boşaltıldı · Melodi modundaki döngün duruyor' : 'Melodi boşaltıldı · şarkın duruyor') + off + ' · Ctrl+Z geri alır');
 }
 // Dosya › Yeni proje: wipe both modes, the vocal take and the mix.
 function confirmNew(x, y) {
@@ -1877,6 +2113,7 @@ function confirmNew(x, y) {
     'Hepsini sil', newProj);
 }
 function newProj() {
+  addBackup(app.p, 'Yeni projeden önce');
   app.transport?.stop();
   const prevMode = app.p.mode;
   app.beginEdit();
@@ -1887,7 +2124,7 @@ function newProj() {
   if (app.p.mode !== prevMode) [app.hist, app.histOther] = [app.histOther, app.hist];
   if (app.voice) { app.voice.stopPlayback(); app.voice.take = null; }
   app.ui.selSet.clear();
-  app.ui.beat = null;
+  app.ui.beat = null; app.ui.beatSet = new Set();
   app.ui.cursor = 0;
   setProjectFile(null); // a new song: the next Kaydet asks where
   autosave(app.p);
@@ -1895,15 +2132,54 @@ function newProj() {
   roll.fitAll();
   toast('Boş proje. Fikirler panelinden bir kalıp seç, çizmeye başla ya da Kayıt ile çal.');
 }
+// Dosya › Son oturumları kurtar: pick one of the saved copies and go back to it. The state
+// you leave is copied first, so this can be undone the same way.
+const fmtWhen = (ms) => new Date(ms).toLocaleString('tr-TR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+async function openBackups(x, y) {
+  const list = await listBackups();
+  const pop = $('#popover');
+  pop.removeAttribute('role');
+  pop.replaceChildren(h('div', { class: 'backups' },
+    h('div', { class: 'bk-head' }, 'Son oturumlar · seçtiğine geri döner (şimdiki hâlin de saklanır)'),
+    list.length ? list.map((b) => h('button', {
+      class: 'bk', onclick: () => confirmPop(x, y, 'Bu hâle dönülsün mü?', `${fmtWhen(b.id)} · ${b.label}: ${b.sum}. Şimdiki hâlin de bir kopya olarak saklanır, istersen ona geri dönebilirsin.`, 'Geri yükle', () => restoreBackup(b.id)),
+    }, h('b', {}, `${fmtWhen(b.id)} · ${b.label}`), h('span', {}, b.sum))) : h('p', { class: 'note', style: 'padding:6px 10px' }, 'Henüz kopya yok.')));
+  pop.hidden = false;
+  pop.style.left = Math.max(8, Math.min(x, innerWidth - pop.offsetWidth - 8)) + 'px';
+  pop.style.top = Math.min(y + 6, innerHeight - pop.offsetHeight - 8) + 'px';
+}
+async function restoreBackup(id) {
+  const raw = await getBackup(id);
+  if (!raw) { toast('Bu kopya bulunamadı'); return; }
+  app.transport?.stop();
+  await addBackup(app.p, 'Geri yüklemeden önce');
+  const prevMode = app.p.mode;
+  app.beginEdit();
+  if (app.p.other) app.histOther.pushSnap(otherSnap());
+  const fresh = normalize(raw);
+  for (const k of Object.keys(app.p)) delete app.p[k];
+  Object.assign(app.p, fresh);
+  if (app.p.mode !== prevMode) [app.hist, app.histOther] = [app.histOther, app.hist];
+  app.ui.selSet.clear();
+  app.ui.beat = null; app.ui.beatSet = new Set();
+  app.ui.beatSet?.clear();
+  setProjectFile(null); // a copy may be of another song: never auto-save it over the open file
+  autosave(app.p);
+  applyAll();
+  roll.fitAll();
+  toast(`${fmtWhen(id)} hâline dönüldü · kaydetmek için Ctrl+S (nereye kaydedeceğini sorar)`);
+}
+
 // Her şeyi sıfırla: Nyxwave as on its very first start. Both modes, the vocal take, every
 // loaded sound, channel names, sound/FX and Sahne settings, keys, pads, panel layout and all
 // settings go; saved .nyx files on disk are left alone.
 function confirmReset(x, y) {
   confirmPop(x, y, 'Her şey sıfırlansın mı?',
-    'Nyxwave ilk açıldığı gibi olur: iki moddaki notalar, akorlar ve beat\'ler, vokal kaydı, yüklediğin bütün sesler, kanal adları, ses/efekt ve Sahne (3D) ayarları, tuş atamaları, pad\'ler, panel yerleşimi ve bütün ayarlar silinir. Kaydettiğin .nyx dosyalarına dokunulmaz. Bu geri alınamaz.',
+    'Nyxwave ilk açıldığı gibi olur: iki moddaki notalar, akorlar ve beat\'ler, vokal kaydı, yüklediğin bütün sesler, kanal adları, ses/efekt ve Sahne (3D) ayarları, tuş atamaları, pad\'ler, panel yerleşimi ve bütün ayarlar silinir. Kaydettiğin .nyx dosyalarına dokunulmaz. Yanlışlıkla olursa projen Dosya › Son oturumları kurtar\'da durur.',
     'Her şeyi sıfırla', factoryReset);
 }
 async function factoryReset() {
+  await addBackup(app.p, 'Her şey sıfırlanmadan önce');
   app.transport?.stop();
   stopPreview();
   try { await clearLibrary(); } catch (err) { console.warn(err); }
@@ -1920,8 +2196,8 @@ $('#newbtn').onclick = (e) => {
         : 'Melodi modundaki notalar, akorlar ve davul ızgarası silinir. Şarkın, kanallar ve sesler kalır. Ctrl+Z geri alır.',
       song ? 'Şarkıyı sil' : 'Melodiyi sil', clearMode)],
     ['Yeni proje (iki mod + ses ayarları)…', () => confirmNew(x, r.bottom)],
-    ['Her şeyi sıfırla (ilk açılış gibi)…', () => confirmReset(x, r.bottom)],
-  ]);
+    IS_MAIN && ['Her şeyi sıfırla (ilk açılış gibi)…', () => confirmReset(x, r.bottom)],
+  ].filter(Boolean));
 };
 $('#export').onclick = exportWav;
 
@@ -1935,6 +2211,7 @@ function undoRedo(fwd) {
   if (keep) { const nd = app.p.tracks.find((t) => t.kind === 'drums'); if (nd) nd.pattern = keep; }
   app.ui.selSet.clear();
   if (!app.p.beats.some((b) => b.id === app.ui.beat)) app.ui.beat = null;
+  app.ui.beatSet = new Set([...app.ui.beatSet].filter((id) => app.p.beats.some((b) => b.id === id)));
   app.engine?.applyTracks(app.p.tracks);
   app.transport?.invalidate();
   autosave(app.p);
@@ -2059,6 +2336,7 @@ function copySel() {
   const groups = selByTrack();
   if (!groups.length) { toast('Önce nota seç (Ctrl+sürükle ya da Ctrl+tık)'); return; }
   clip = partOf(groups);
+  lastCopy = 'notes';
   toast(`${clip.length} nota kopyalandı · Ctrl+V: farenin olduğu yere yapıştır (ilk nota farenin satırına gelir)`);
 }
 function pasteClip() {
@@ -2082,7 +2360,11 @@ function onKeyDown(e) {
   // notes selected: the arrows move them (else they keep their own job, e.g. ↑/↓ octave)
   if (e.code.startsWith('Arrow') && app.ui.selSet.size && !e.defaultPrevented && !e.altKey && !e.metaKey) { e.preventDefault(); nudgeSel(e); return; }
   if (e.ctrlKey || e.metaKey) {
-    const map = { KeyZ: () => undoRedo(e.shiftKey), KeyY: () => undoRedo(true), KeyS: () => saveProject(e.shiftKey), KeyO: openProject, KeyE: exportWav, KeyA: selectAll, KeyD: duplicateSel, KeyC: copySel, KeyV: pasteClip,
+    // clips selected on the lanes (and no notes): C / V / D work on the clips
+    const song = app.p.mode === 'song', clips = song && !app.ui.selSet.size && app.ui.beatSet.size > 0;
+    const pasteB = song && beatClip && (lastCopy === 'beats' || !clip || roll.laneSpot());
+    const map = { KeyZ: () => undoRedo(e.shiftKey), KeyY: () => undoRedo(true), KeyS: () => saveProject(e.shiftKey), KeyO: openProject, KeyE: exportWav, KeyA: selectAll,
+      KeyD: clips ? () => duplicateBeats() : duplicateSel, KeyC: clips ? () => copyBeats() : copySel, KeyV: pasteB ? () => pasteBeats() : pasteClip,
       KeyR: () => (app.ui.selSet.size ? repeatSel() : toggleRecord()), KeyB: repeatSel }; // Ctrl+R: repeat a selection, else record
     if (map[e.code]) { e.preventDefault(); if (!e.repeat) map[e.code](); }
     else if (['KeyP', 'KeyF', 'KeyG', 'KeyU'].includes(e.code)) e.preventDefault();
@@ -2090,15 +2372,15 @@ function onKeyDown(e) {
   }
   if (e.code === 'F5' || e.code === 'F3' || e.code === 'F7') { e.preventDefault(); return; }
   if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) togglePlay(); return; }
-  if (e.key === 'Escape') { closePop(); app.ui.selSet.clear(); if (app.ui.beat) selectBeat(null); roll.dirty = true; return; }
+  if (e.key === 'Escape') { closePop(); app.ui.selSet.clear(); if (app.ui.beatSet.size) selectBeat(null); roll.dirty = true; return; }
   if ((e.code === 'Delete' || e.code === 'Backspace') && app.ui.selSet.size) {
     const groups = selByTrack(), sel = app.ui.selSet;
     if (groups.length) { app.beginEdit(); for (const [t] of groups) t.notes = t.notes.filter((n) => !sel.has(n)); sel.clear(); app.changed(); }
     return;
   }
-  if (e.code === 'Delete' && app.p.mode === 'song' && app.ui.beat) { // the selected beat clip
-    const b = app.p.beats.find((x) => x.id === app.ui.beat);
-    if (b) removeBeat(b);
+  if (e.code === 'Delete' && app.p.mode === 'song' && app.ui.beatSet.size) { // the selected clip(s)
+    const list = selectedBeats();
+    if (list.length) removeBeats(list);
     return;
   }
   const b = settings.keys[e.code];

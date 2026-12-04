@@ -83,7 +83,7 @@ export const DEFAULT_LAYOUT = {
 
 export function loadSettings() {
   const base = {
-    keys: defaultBindings(), grid: false, view: 'auto', ambient: 'full', follow: true, snap: true, trail: 'mid', layout: structuredClone(DEFAULT_LAYOUT),
+    keys: defaultBindings(), grid: false, view: 'auto', ambient: 'full', follow: true, snap: true, autoFile: true, trail: 'mid', layout: structuredClone(DEFAULT_LAYOUT),
     clock: true, // small session clock in the bar under the notes
     discord: discordDefaults(),
     rec: { bars: 2, start: 0, q: 1, countIn: true, metro: true },

@@ -20,7 +20,16 @@ export const stepDur = (project, slow) => 60 / (project.bpm * slow) / 4;
 // different lanes all play together.
 export function drumLayers(project, step) {
   if (project.mode === 'song') {
-    return (project.beats || []).filter((b) => b.pat && step >= b.s && step < b.s + b.n).map((b) => [b.pat, (step - b.s) % 16, b]);
+    const out = [];
+    for (const b of project.beats || []) {
+      if (step < b.s || step >= b.s + b.n) continue;
+      if (b.pat) out.push([b.pat, (step - b.s) % 16, b]);
+      else if (b.merged) { // joined beats: every part under this step (the whole block repeats every span)
+        const r = (step - b.s) % b.merged.span;
+        for (const pt of b.merged.parts) if (r >= pt.o && r < pt.o + pt.n) out.push([pt.pat, (r - pt.o) % 16, b]);
+      }
+    }
+    return out;
   }
   const dr = project.tracks.find((x) => x.kind === 'drums');
   return dr ? [[dr.pattern, step % 16, null]] : [];

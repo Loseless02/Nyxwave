@@ -96,13 +96,13 @@ export class Roll {
   lanes() {
     let n = 1;
     for (const b of this.app.p.beats || []) n = Math.max(n, b.lane + 1);
-    if (this.drag?.type === 'beatMove') n = Math.max(n, this.drag.b.lane + 2);
+    if (this.drag?.type === 'beatMove') n = Math.max(n, ...this.drag.group.map((o) => o.b.lane + 2));
     if (this.drop) n = Math.max(n, this.drop.lane + 1);
     return Math.min(MAX_LANES, n);
   }
   laneAt(y) { return Math.max(0, Math.min(MAX_LANES - 1, Math.floor((y - CHORD_END) / LANE_H))); }
   // Zoom out far enough to see the whole song, however long it is.
-  get minPps() { return Math.max(0.6, Math.min(6, (this.w - GUT - 24) / (this.app.p.bars * 16))); }
+  get minPps() { return Math.max(0.06, Math.min(6, (this.w - GUT - 24) / (this.app.p.bars * 16))); }
   // Start point: where playback begins. While playing, the moving playhead is what you grab.
   get cursor() { return Math.min(this.app.ui.cursor || 0, this.app.p.bars * 16 - 1); }
   markX() { return this.X(this.pos ?? this.cursor); }
@@ -125,6 +125,13 @@ export class Roll {
     const hv = this.hover;
     if (!hv || hv.x <= GUT || hv.y <= HDR) return null;
     return { step: Math.max(0, Math.floor(this.stepAt(hv.x))), pitch: Math.max(12, Math.min(115, this.pitchAt(hv.y))) };
+  }
+  // Where pasted clips land (Şarkı): the step and lane under the mouse on the clip lanes, or null.
+  laneSpot() {
+    this.syncHdr();
+    const hv = this.hover;
+    if (!this.song || !hv || hv.x <= GUT || hv.y < CHORD_END || hv.y >= HDR) return null;
+    return { step: Math.max(0, this.stepAt(hv.x)), lane: this.laneAt(hv.y) };
   }
   get mode() {
     const v = this.app.settings.view || 'auto';
@@ -429,32 +436,59 @@ export class Roll {
     return hit;
   }
 
+  // Ctrl+click: add/remove a clip · drag on empty lane space: select every clip it touches ·
+  // drag (or stretch) one of several selected clips: they all move (stretch) together
   beatDown(e, x, y) {
-    const app = this.app, hit = this.beatAt(x, y);
+    const app = this.app, hit = this.beatAt(x, y), set = app.ui.beatSet;
     if (e.button === 2) { app.openBeatMenu?.(hit?.b ?? null, e.clientX, e.clientY, Math.max(0, Math.floor(this.stepAt(x) / 16) * 16), this.laneAt(y)); return; }
     if (e.button !== 0) return;
-    app.selectBeat?.(hit ? hit.b.id : null);
-    if (!hit) return;
-    this.drag = { type: hit.edge ? 'beatSize' : 'beatMove', b: hit.b, sx: x, sy: y, os: hit.b.s, on: hit.b.n, ol: hit.b.lane, began: false };
+    if (hit && e.ctrlKey) { app.toggleBeat?.(hit.b.id); return; }
+    if (!hit) {
+      if (!e.ctrlKey) app.selectBeat?.(null);
+      this.drag = { type: 'beatBand', sx: x, sy: y, x, y, base: new Set(e.ctrlKey ? set : []) };
+      return;
+    }
+    const group = set.has(hit.b.id) && set.size > 1;
+    if (!group) app.selectBeat?.(hit.b.id);
+    const list = group ? app.p.beats.filter((b) => set.has(b.id)) : [hit.b];
+    this.drag = { type: hit.edge ? 'beatSize' : 'beatMove', b: hit.b, sx: x, sy: y, began: false, group: list.map((b) => ({ b, s: b.s, n: b.n, lane: b.lane })) };
     this.cv.style.cursor = hit.edge ? 'ew-resize' : 'grabbing';
   }
 
-  beatDrag(x, y, fine) {
-    const d = this.drag, app = this.app, b = d.b, max = MAX_BARS * 16;
-    // beats snap to bars; sounds move by beats and stretch by whole repeats (Alt: single steps)
-    const q = !b.smp ? 16 : fine ? 1 : d.type === 'beatMove' ? 4 : b.len;
-    const k = Math.round((x - d.sx) / (q * this.pps)) * q;
-    let s = b.s, n = b.n, lane = b.lane;
-    if (d.type === 'beatMove') {
-      s = Math.max(0, Math.min(max - b.n, d.os + k));
-      lane = Math.max(0, Math.min(MAX_LANES - 1, d.ol + Math.round((y - d.sy) / LANE_H)));
-    } else {
-      n = Math.max(q, Math.min(max - b.s, d.on + k)); // longer = it repeats
-      if (b.smp && !fine) n = Math.min(max - b.s, Math.max(b.len, Math.round(n / b.len) * b.len));
+  applyBeatBand(d) {
+    const x0 = Math.min(d.sx, d.x), x1 = Math.max(d.sx, d.x), y0 = Math.min(d.sy, d.y), y1 = Math.max(d.sy, d.y);
+    const ids = new Set(d.base);
+    for (const b of this.app.p.beats || []) {
+      const bx0 = this.X(b.s), bx1 = this.X(b.s + b.n), by0 = CHORD_END + b.lane * LANE_H + 2, by1 = by0 + LANE_H - 4;
+      if (bx0 < x1 && bx1 > x0 && by0 < y1 && by1 > y0) ids.add(b.id);
     }
-    if (s === b.s && n === b.n && lane === b.lane) return;
+    this.app.setBeatSel?.(ids);
+  }
+
+  beatDrag(x, y, fine) {
+    const d = this.drag, app = this.app, max = MAX_BARS * 16, G = d.group;
+    // beats snap to bars; sounds move by beats and stretch by whole repeats (Alt: single steps)
+    const anyBeat = G.some((o) => !o.b.smp);
+    const q = anyBeat ? 16 : fine ? 1 : d.type === 'beatMove' ? 4 : G.length === 1 ? G[0].b.len : 4;
+    let k = Math.round((x - d.sx) / (q * this.pps)) * q;
+    const next = [];
+    if (d.type === 'beatMove') {
+      k = Math.max(k, -Math.min(...G.map((o) => o.s)));
+      k = Math.min(k, max - Math.max(...G.map((o) => o.s + o.n)));
+      let dl = Math.round((y - d.sy) / LANE_H);
+      dl = Math.max(-Math.min(...G.map((o) => o.lane)), Math.min(MAX_LANES - 1 - Math.max(...G.map((o) => o.lane)), dl));
+      for (const o of G) next.push([o.b, o.s + k, o.b.n, o.lane + dl]);
+    } else {
+      for (const o of G) {
+        let n = Math.max(o.b.smp ? 1 : 16, Math.min(max - o.b.s, o.n + k)); // longer = it repeats
+        if (o.b.smp && !fine) n = Math.min(max - o.b.s, Math.max(o.b.len, Math.round(n / o.b.len) * o.b.len));
+        if (!o.b.smp) n = Math.max(16, Math.floor(n / 16) * 16);
+        next.push([o.b, o.b.s, n, o.b.lane]);
+      }
+    }
+    if (next.every(([b, s, n, l]) => b.s === s && b.n === n && b.lane === l)) return;
     if (!d.began) { app.beginEdit(); d.began = true; }
-    b.s = s; b.n = n; b.lane = lane;
+    for (const [b, s, n, l] of next) { b.s = s; b.n = n; b.lane = l; }
     app.beatsChanged?.(); // the song grows if a clip now runs past its end
     this.dirty = true;
   }
@@ -645,6 +679,7 @@ export class Roll {
     }
     if (['cursor', 'loopEdge', 'ruler', 'barsEnd'].includes(d.type)) { this.rulerMove(e, x); return; }
     if (d.type === 'beatMove' || d.type === 'beatSize') { this.beatDrag(x, y, e.altKey); return; }
+    if (d.type === 'beatBand') { d.x = x; d.y = y; this.applyBeatBand(d); this.dirty = true; return; }
     if (d.type === 'gutter') {
       const p = this.pitchAt(y);
       if (p !== d.p) { app.live.off(d.p, 'mouse'); app.live.on(p, 'mouse'); d.p = p; }
@@ -853,8 +888,10 @@ export class Roll {
     this.syncHdr();
     const [x, y] = this.local(e);
     const view = this.flowing ? this.linesView() : this.edit;
-    if (e.ctrlKey) {
-      // zoom around the cursor, both ways: far enough out to see a whole 64-bar song and
+    if (e.ctrlKey && e.shiftKey) { // sideways only: just how wide the notes are
+      this.zoomX(Math.exp(-(e.deltaY || e.deltaX) * 0.0018), x);
+    } else if (e.ctrlKey) {
+      // zoom around the cursor, both ways: far enough out to see a whole song and
       // every note top to bottom without scrolling
       const f = Math.exp(-e.deltaY * 0.0018);
       const anchorX = this.stepAt(x);
@@ -879,12 +916,22 @@ export class Roll {
     this.dirty = true;
   }
 
+  // Horizontal zoom only (the slider next to Sığdır, Ctrl+Shift+wheel), around canvas x
+  // (default: the middle of the view). Rows stay as they are.
+  zoomX(f, x = GUT + (this.w - GUT) / 2) {
+    const anchor = this.stepAt(x);
+    this.pps = Math.max(this.minPps, Math.min(200, this.pps * f));
+    this.setX0(anchor - (x - GUT) / this.pps, true);
+    this.dirty = true;
+  }
+
   // ---------- drawing ----------
   draw() {
     if (!this.dirty) return;
     this.dirty = false;
     this.syncHdr();
     if (this.pps < this.minPps) this.pps = this.minPps; // the song got shorter or the window narrower
+    if (this.pps !== this.shownPps) { this.shownPps = this.pps; this.onZoom?.(); }
     const g = this.g, w = this.w, h = this.h;
     g.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     g.fillStyle = '#07060d';
@@ -904,11 +951,16 @@ export class Roll {
     const s0 = Math.max(0, Math.floor(this.x0)), s1 = Math.min(total, Math.ceil(this.x0 + this.visSteps));
     const beatA = strong ? 0.075 * clamp01((pps * 4 - 14) / 26) : 0; // beats 14..40 px apart
     const stepA = strong ? 0.035 * clamp01((pps - 9) / 9) : 0; // steps 9..18 px apart
-    const dense = pps * 16 < 22; // bars squeezed together: every 4th one stays strong
-    for (let s = s0; s <= s1; s++) {
+    // bars squeezed together: every 4th (16th, ...) one stays strong, the rest fade, then go
+    let per = 16;
+    while (per * pps < 22) per *= 4;
+    const dense = per > 16, faint = pps * 16 >= 5;
+    const inc = beatA < 0.004 && stepA < 0.004 ? 16 : 1;
+    for (let s = Math.floor(s0 / inc) * inc; s <= s1; s += inc) {
       const x = Math.round(this.X(s));
       if (s % 16 === 0) {
-        const major = !dense || s % 64 === 0;
+        const major = !dense || s % per === 0;
+        if (!major && !faint) continue;
         g.fillStyle = strong ? `rgba(206,184,255,${major ? 0.3 : 0.13})` : 'rgba(255,255,255,0.05)';
         g.fillRect(x, HDR, strong && major && !dense ? 1.5 : 1, this.h - HDR);
         continue;
@@ -1311,10 +1363,12 @@ export class Roll {
     const s0 = Math.max(0, Math.floor(this.x0)), s1 = Math.ceil(this.x0 + this.visSteps);
     const bw = 16 * this.pps;
     // zoomed far out: number every 2nd/4th/... bar so the labels don't run into each other
-    const every = bw >= 26 ? 1 : 2 ** Math.ceil(Math.log2(26 / bw));
+    const room = total > 99 * 16 ? 32 : 26; // 3-digit bar numbers need a little more
+    const every = bw >= room ? 1 : 2 ** Math.ceil(Math.log2(room / bw));
     for (let b = Math.floor(s0 / 16); b * 16 <= Math.min(s1, total - 1); b++) {
       const x = this.X(b * 16);
       if (x + bw < GUT) continue;
+      if (bw < 8 && b % every !== 0 && b !== curBar && !p.chords[b]) continue; // nothing to draw
       g.save();
       g.beginPath(); g.rect(GUT, 0, this.w - GUT, HDR); g.clip();
       if (hv && hv.y < CHORD_END && hv.x >= x && hv.x < x + bw) {
@@ -1410,8 +1464,8 @@ export class Roll {
     for (const b of beats) {
       const x = this.X(b.s), w = b.n * pps, y = y0 + b.lane * LANE_H + 2;
       if (x + w < GUT || x > this.w) continue;
-      const sel = app.ui.beat === b.id, on = at != null && at >= b.s && at < b.s + b.n;
-      const C = b.smp ? SMP_C : DRUM_C, every = b.smp ? b.len : 16;
+      const sel = app.ui.beatSet.has(b.id) || app.ui.beat === b.id, on = at != null && at >= b.s && at < b.s + b.n;
+      const C = b.smp ? SMP_C : DRUM_C, every = b.smp ? b.len : b.merged ? b.merged.span : 16;
       g.fillStyle = rgba(C, sel ? 0.32 : on ? 0.26 : 0.16);
       roundRect(g, x + 0.5, y, w - 1, hh, 5); g.fill();
       g.strokeStyle = sel ? '#fff' : rgba(C, on ? 0.95 : 0.6);
@@ -1441,10 +1495,12 @@ export class Roll {
       } else {
         const from = Math.max(0, Math.floor((GUT - x) / pps)), to = Math.min(b.n, Math.ceil((this.w - x) / pps));
         for (let i = from; i < to; i++) {
-          const k = i % 16, cx = x + (i + 0.5) * pps;
+          const cx = x + (i + 0.5) * pps;
+          // the patterns playing at this step: its own, or every part of a merged clip under it
+          const pats = b.pat ? [[b.pat, i % 16]] : b.merged.parts.flatMap((pt) => { const r = i % b.merged.span; return r >= pt.o && r < pt.o + pt.n ? [[pt.pat, (r - pt.o) % 16]] : []; });
           for (const [rows, ly, rad] of BEAT_DOTS) {
             let v = 0;
-            for (const id of rows) v = Math.max(v, b.pat[id]?.[k] || 0);
+            for (const id of rows) for (const [pat, k] of pats) v = Math.max(v, pat[id]?.[k] || 0);
             if (!v) continue;
             g.fillStyle = v === 2 ? '#ffffff' : sel ? '#e9e1ff' : '#c4b2ff';
             g.beginPath(); g.arc(cx, y + ly, Math.min(rad, pps * 0.45 + 0.7), 0, Math.PI * 2); g.fill();
@@ -1456,13 +1512,21 @@ export class Roll {
         g.font = `600 10px ${FONT}`;
         const reps = b.n / every;
         const tags = b.smp ? [(b.speed ?? 1) !== 1 ? '%' + Math.round(b.speed * 100) : '', b.pitch ? (b.pitch > 0 ? '+' : '') + b.pitch : ''].filter(Boolean).join(' ') : '';
-        g.fillText((reps > 1 && Number.isInteger(reps) ? `${b.name} ×${reps}` : b.name) + (tags ? ' · ' + tags : ''), Math.max(x, GUT) + 6, y + 10);
+        const nm = b.merged ? `${b.name} (${b.merged.parts.length} beat)` : b.name;
+        g.fillText((reps > 1 && Number.isInteger(reps) ? `${nm} ×${reps}` : nm) + (tags ? ' · ' + tags : ''), Math.max(x, GUT) + 6, y + 10);
       }
       if (w > 14) { // grip: pull the right edge to repeat
         g.fillStyle = 'rgba(255,255,255,0.5)';
         g.fillRect(x + w - 6, y + hh / 2 - 5, 1, 10);
         g.fillRect(x + w - 4, y + hh / 2 - 5, 1, 10);
       }
+    }
+    if (this.drag?.type === 'beatBand') { // selecting clips with a box
+      const d = this.drag, bx = Math.min(d.sx, d.x), by = Math.max(y0, Math.min(d.sy, d.y));
+      g.fillStyle = 'rgba(255,79,176,0.08)'; g.strokeStyle = 'rgba(255,79,176,0.7)'; g.setLineDash([4, 3]);
+      g.fillRect(bx, by, Math.abs(d.x - d.sx), Math.min(y0 + H, Math.max(d.sy, d.y)) - by);
+      g.strokeRect(bx + 0.5, by + 0.5, Math.abs(d.x - d.sx), Math.min(y0 + H, Math.max(d.sy, d.y)) - by);
+      g.setLineDash([]);
     }
     if (this.drop) { // a sound being dragged in from the Sesler panel
       const d = this.drop, x = this.X(d.s), y = y0 + d.lane * LANE_H + 2;

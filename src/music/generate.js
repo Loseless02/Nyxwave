@@ -59,7 +59,7 @@ function voice(ch, prev) {
   return best || tones.map((t) => 60 + mod12(t));
 }
 
-const track = (p, id) => p.tracks.find((t) => t.id === id);
+const track = (p, id) => p.tracks.find((t) => t.id === id) || { notes: [] }; // a deleted channel: nothing to fill
 
 // Fill pad, bass, arp (and drums) from the chord strip. onlyBar: refill just that bar.
 export function autoFill(project, style, onlyBar = null) {

@@ -2,8 +2,20 @@ import { DRUM_ROWS, defaultRows } from './audio/drums.js';
 import { applyProgression, autoFill, PROGRESSIONS } from './music/generate.js';
 
 const KEY = 'nyxwave.project.v1';
-export const MAX_BARS = 64;
+// Which Nyxwave window this is: "main", or a second one from Dosya › Yeni pencere ("view-N";
+// in a browser, ?w=N). A second window keeps its project in sessionStorage (its own, gone
+// when it closes), so it never overwrites what the main window brings back on the next start.
+const LABEL = (() => {
+  try { return window.__TAURI__?.window?.getCurrentWindow?.().label || (new URLSearchParams(location.search).get('w') ? 'view' : 'main'); } catch { return 'main'; }
+})();
+export const IS_MAIN = LABEL === 'main';
+export const WINDOW_NO = IS_MAIN ? 1 : +(LABEL.match(/\d+/)?.[0] || 2);
+export const projectStore = () => { try { return IS_MAIN ? localStorage : sessionStorage; } catch { return null; } };
+// A song can run to 999 bars (about half an hour at 120 BPM); past that a WAV export would need
+// gigabytes of memory.
+export const MAX_BARS = 999;
 export const BAR_CHOICES = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64];
+export const SONG_BAR_CHOICES = [96, 128, 192, 256, 384, 512, 768, 999];
 
 // Per-channel effect defaults (every channel gets the same set of controls).
 const FX = {
@@ -71,7 +83,10 @@ export function normalize(p) {
     if (bt.rows) nt.rows = Object.fromEntries(Object.entries(bt.rows).map(([k, v]) => [k, { ...v, ...(t.rows?.[k] || {}) }]));
     out.tracks.push(nt);
   }
-  base.tracks.forEach((bt, i) => { if (!seen.has(bt.id)) out.tracks.splice(Math.min(i, out.tracks.length), 0, bt); });
+  // built-in channels the user deleted stay deleted (p.removed)
+  const removed = new Set((p.removed || []).filter((id) => !seen.has(id) && known.get(id)?.kind === 'synth' && id !== 'smp'));
+  base.tracks.forEach((bt, i) => { if (!seen.has(bt.id) && !removed.has(bt.id)) out.tracks.splice(Math.min(i, out.tracks.length), 0, bt); });
+  out.removed = [...removed];
   out.mode = p.mode === 'song' ? 'song' : 'loop';
   Object.assign(out, normPart({ ...p, mode: out.mode }));
   for (const t of out.tracks) if (t.kind === 'synth') t.notes = dedupeNotes(t.notes);
@@ -106,7 +121,24 @@ const num = (v, def, lo, hi) => (Number.isFinite(+v) && v !== null && v !== '' ?
 function normBeats(list) {
   if (!Array.isArray(list)) return [];
   const lane = (b) => Math.max(0, Math.min(MAX_LANES - 1, Math.round(+b.lane) || 0));
-  return list.filter((b) => b && (b.pat || b.smp)).map((b, i) => (b.smp ? {
+  const pat = (src) => Object.fromEntries(DRUM_ROWS.map((r) => [r.id, Array.from({ length: 16 }, (_, k) => [0, 1, 2].includes(src?.[r.id]?.[k]) ? src[r.id][k] : 0)]));
+  const bars = (v) => Math.max(16, Math.round((+v || 16) / 16) * 16);
+  return list.filter((b) => b && (b.pat || b.smp || b.merged?.parts?.length)).map((b, i) => (b.merged ? {
+    // beats joined into one clip ("Birleştir"): each part keeps its pattern, place and lane
+    // inside the clip, so "Ayır" puts them back exactly where they were
+    id: String(b.id || 'b' + (i + 1)),
+    name: String(b.name || 'Birleşik'),
+    s: Math.max(0, Math.round(+b.s) || 0),
+    n: bars(b.n),
+    lane: lane(b),
+    merged: {
+      span: bars(b.merged.span),
+      parts: b.merged.parts.filter((pt) => pt && pt.pat).map((pt, j) => ({
+        id: String(pt.id || ''), name: String(pt.name || `Beat ${j + 1}`), o: Math.max(0, Math.round(+pt.o) || 0),
+        lane: Math.max(0, Math.min(MAX_LANES - 1, Math.round(+pt.lane) || 0)), n: bars(pt.n), pat: pat(pt.pat),
+      })),
+    },
+  } : b.smp ? {
     id: String(b.id || 'b' + (i + 1)),
     name: String(b.name || 'Ses'),
     smp: String(b.smp),
@@ -120,9 +152,9 @@ function normBeats(list) {
     id: String(b.id || 'b' + (i + 1)),
     name: String(b.name || `Beat ${i + 1}`),
     s: Math.max(0, Math.round(+b.s) || 0),
-    n: Math.max(16, Math.round((+b.n || 16) / 16) * 16),
+    n: bars(b.n),
     lane: lane(b),
-    pat: Object.fromEntries(DRUM_ROWS.map((r) => [r.id, Array.from({ length: 16 }, (_, k) => [0, 1, 2].includes(b.pat[r.id]?.[k]) ? b.pat[r.id][k] : 0)])),
+    pat: pat(b.pat),
   }));
 }
 
@@ -208,22 +240,22 @@ export function dedupeNotes(notes, prefer) {
 
 export function load() {
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = projectStore().getItem(KEY);
     if (raw) return normalize(JSON.parse(raw));
   } catch { /* corrupted or blocked storage */ }
-  return newProject(true);
+  return newProject(IS_MAIN); // a second window starts empty, ready for Proje aç
 }
 
 let saveTimer = 0;
 // Write a project right now (no waiting), e.g. the empty one after a full reset.
 export function saveNow(p) {
   clearTimeout(saveTimer);
-  try { localStorage.setItem(KEY, JSON.stringify(p)); } catch { /* */ }
+  try { projectStore().setItem(KEY, JSON.stringify(p)); } catch { /* */ }
 }
 export function autosave(p) {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    try { localStorage.setItem(KEY, JSON.stringify(p)); } catch { /* storage full/blocked */ }
+    try { projectStore().setItem(KEY, JSON.stringify(p)); } catch { /* storage full/blocked */ }
   }, 600);
 }
 

@@ -49,6 +49,11 @@ select, input[type="number"] {
   outline-offset: 1px;
 }
 select { cursor: pointer; }
+/* sized for "999 ölçü", not for its longest option ("Bittiği yerde bitir ..."), which pushed the top bar past the window */
+#bars { width: 94px; }
+.hzoom { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+.hzoom svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.hzoom input { width: 110px; accent-color: var(--pink); cursor: pointer; }
 select option, select optgroup { background: #171326; }
 input[type="number"] { width: 58px; }
 .grow { flex: 1; align-self: stretch; }
@@ -57,13 +62,15 @@ input[type="number"] { width: 58px; }
 
 /* ---------- top bar ---------- */
 .top {
-  display: flex; align-items: center; gap: 9px;
-  padding-left: 14px;
+  display: flex; align-items: center; gap: 6px; /* everything, window buttons included, fits 1440 px */
+  padding-left: 11px;
   background: #0a0812;
   border-bottom: 1px solid var(--line);
 }
 .brand { display: flex; align-items: center; gap: 8px; font: 600 16px var(--display); letter-spacing: 0.03em; }
 .brand svg { width: 24px; height: 24px; }
+.brand span { white-space: nowrap; }
+.brand.second span { font-size: 14px; letter-spacing: 0; } /* "Nyxwave 2" in the same width as "Nyxwave" */
 .transport { display: flex; align-items: center; gap: 8px; }
 .play {
   width: 34px; height: 34px; border-radius: 50%;
@@ -74,9 +81,17 @@ input[type="number"] { width: 58px; }
 }
 .play:hover { transform: scale(1.06); box-shadow: 0 0 22px rgba(255, 79, 176, 0.5); }
 .play svg { width: 14px; height: 14px; fill: #120a1a; }
+.stopbtn {
+  width: 30px; height: 30px; border-radius: 50%;
+  display: grid; place-items: center;
+  background: #1a1626; border: 1px solid var(--line);
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.stopbtn:hover { background: #241e34; border-color: rgba(255, 79, 176, 0.5); }
+.stopbtn svg { width: 12px; height: 12px; fill: var(--text); }
 .fields { display: flex; align-items: center; gap: 12px; }
 .field { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
-.meter { width: 64px; height: 6px; border-radius: 3px; background: #14111d; }
+.meter { width: 44px; height: 6px; border-radius: 3px; background: #14111d; }
 .ghost, .primary {
   height: 30px; padding: 0 12px; border-radius: 8px; white-space: nowrap;
   border: 1px solid var(--line-2);
@@ -283,6 +298,8 @@ details.fx summary:hover { color: var(--text); }
 .pianobar { display: flex; align-items: center; gap: 12px; padding: 4px 12px 4px; min-width: 0; }
 .clock { display: inline-flex; align-items: center; gap: 4px; color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: default; }
 .clock[hidden] { display: none; }
+.saved { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.saved.nofile svg { display: none; }
 .clock svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
 .pianobar .hint { flex: 1; color: var(--dim); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .oct { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; }
@@ -429,6 +446,10 @@ body.dropping::after {
 .popover hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
 /* chord picker: chords of the scale on the left, any chord (root on a little keyboard + type) on the right */
 .cp { display: flex; gap: 8px; }
+.backups { width: 380px; max-height: 60vh; overflow: auto; }
+.bk-head { padding: 4px 10px 8px; color: var(--muted); font-size: 11px; }
+.popover .bk { flex-direction: column; align-items: flex-start; gap: 2px; }
+.popover .bk b { font: 600 13px var(--display); }
 .cp-scale { min-width: 200px; }
 .cp-any { width: 200px; padding: 4px 4px 2px 10px; border-left: 1px solid var(--line); }
 .cp-head { display: flex; justify-content: space-between; align-items: baseline; padding: 4px 0 8px; color: var(--muted); font-size: 11px; }

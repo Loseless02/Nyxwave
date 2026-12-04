@@ -162,6 +162,61 @@ fn fit_zoom(w: &tauri::WebviewWindow) {
     let _ = w.set_zoom((width / 1440.0).clamp(0.6, 1.0));
 }
 
+/// A Nyxwave window: "main", or "view-N" for Dosya › Yeni pencere (a second, independent
+/// Nyxwave to open another project in, e.g. to compare two songs side by side).
+fn build_window(app: &AppHandle, label: &str, title: &str) -> tauri::Result<tauri::WebviewWindow> {
+    let handle = app.clone();
+    WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
+        .title(title)
+        .inner_size(1440.0, 900.0)
+        .min_inner_size(1000.0, 620.0)
+        .center()
+        .decorations(false)
+        .shadow(true)
+        .background_color(BG)
+        // Let the page receive dropped audio files (HTML5 drag & drop).
+        .disable_drag_drop_handler()
+        // Panels popped out with window.open() become real windows that keep
+        // window.opener, so the window that opened them keeps driving them (one audio engine).
+        .on_new_window(move |_url, features| {
+            let n = POPOUT_ID.fetch_add(1, Ordering::Relaxed);
+            let built = WebviewWindowBuilder::new(
+                &handle,
+                format!("panel-{n}"),
+                WebviewUrl::External("about:blank".parse().unwrap()),
+            )
+            .window_features(features)
+            .title("Nyxwave")
+            .background_color(BG)
+            .on_document_title_changed(|w, title| {
+                let _ = w.set_title(&title);
+            })
+            .build();
+            match built {
+                Ok(window) => NewWindowResponse::Create { window },
+                Err(_) => NewWindowResponse::Deny,
+            }
+        })
+        .build()
+}
+
+static VIEW_ID: AtomicU32 = AtomicU32::new(2);
+
+// async: on Windows, building a webview window inside a synchronous command deadlocks
+#[tauri::command]
+async fn new_window(app: AppHandle) -> Result<(), String> {
+    let n = VIEW_ID.fetch_add(1, Ordering::Relaxed);
+    let w = build_window(&app, &format!("view-{n}"), &format!("Nyxwave {n}")).map_err(|e| e.to_string())?;
+    fit_to_screen(&w, 1000.0, 620.0);
+    fit_zoom(&w);
+    // a little down and to the right of the first one, so both are visible
+    if let Ok(pos) = w.outer_position() {
+        let _ = w.set_position(tauri::PhysicalPosition::new(pos.x + 48 * (n as i32 - 1), pos.y + 36 * (n as i32 - 1)));
+    }
+    let _ = w.set_focus();
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(discord::Discord::start())
@@ -171,48 +226,18 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![save_file, open_project, discord_set, discord_status])
+        .invoke_handler(tauri::generate_handler![save_file, open_project, discord_set, discord_status, new_window])
         .setup(|app| {
-            let handle = app.handle().clone();
-            let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("Nyxwave")
-                .inner_size(1440.0, 900.0)
-                .min_inner_size(1000.0, 620.0)
-                .center()
-                .decorations(false)
-                .shadow(true)
-                .background_color(BG)
-                // Let the page receive dropped audio files (HTML5 drag & drop).
-                .disable_drag_drop_handler()
-                // Panels popped out with window.open() become real windows that keep
-                // window.opener, so the main window keeps driving them (one audio engine).
-                .on_new_window(move |_url, features| {
-                    let n = POPOUT_ID.fetch_add(1, Ordering::Relaxed);
-                    let built = WebviewWindowBuilder::new(
-                        &handle,
-                        format!("panel-{n}"),
-                        WebviewUrl::External("about:blank".parse().unwrap()),
-                    )
-                    .window_features(features)
-                    .title("Nyxwave")
-                    .background_color(BG)
-                    .on_document_title_changed(|w, title| {
-                        let _ = w.set_title(&title);
-                    })
-                    .build();
-                    match built {
-                        Ok(window) => NewWindowResponse::Create { window },
-                        Err(_) => NewWindowResponse::Deny,
-                    }
-                })
-                .build()?;
+            let main = build_window(app.handle(), "main", "Nyxwave")?;
             fit_to_screen(&main, 1000.0, 620.0);
             fit_zoom(&main);
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
-                if let Some(w) = window.app_handle().get_webview_window("main") {
+            let label = window.label();
+            let nyx = label == "main" || label.starts_with("view-");
+            if nyx && matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+                if let Some(w) = window.app_handle().get_webview_window(label) {
                     fit_zoom(&w);
                 }
             }
