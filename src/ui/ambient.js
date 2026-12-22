@@ -9,6 +9,7 @@ export class Ambient {
     this.kick = 0; this.snare = 0; this.hat = 0; this.bass = 0; this.tom = 0;
     this.sparks = [];
     this.last = performance.now();
+    this.drift = 0; // stars slide by while it plays, near ones faster
     this.scan = null;
   }
 
@@ -34,6 +35,7 @@ export class Ambient {
     const now = performance.now(), dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
     const k = (rate) => Math.exp(-dt * rate);
+    this.drift += dt * 0.006;
     this.kick *= k(7); this.snare *= k(9); this.hat *= k(12); this.tom *= k(6);
     this.bass += ((level ?? 0) - this.bass) * Math.min(1, dt * 10);
     for (const s of STARS) s.hot *= k(5);
@@ -73,7 +75,7 @@ export class Ambient {
       const a = (0.18 + 0.15 * Math.sin(t * 1.7 + s.tw) + 0.8 * s.hot) * I;
       if (a < 0.03) continue;
       g.fillStyle = `rgba(255,235,255,${Math.min(1, a)})`;
-      const sx = x + s.x * w, sy = y + s.y * (hz - y) * 0.9;
+      const sx = x + ((s.x - this.drift * s.r) % 1 + 1) % 1 * w, sy = y + s.y * (hz - y) * 0.9;
       g.fillRect(sx, sy, s.r + s.hot * 1.2, s.r + s.hot * 1.2);
     }
 

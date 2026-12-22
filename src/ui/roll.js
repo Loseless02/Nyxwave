@@ -36,8 +36,8 @@ const SNAP_C = '#3fe0e8'; // magnet line
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 const FONT = '"Bahnschrift", "Segoe UI Variable Text", "Segoe UI", sans-serif';
 const BLACK = new Set([1, 3, 6, 8, 10]);
-const ease = (t) => (1 - Math.cos(Math.PI * Math.max(0, Math.min(1, t)))) / 2; // sine-shaped glide
 const HALF_MAX = 3; // longest half-glide between two notes, in steps
+const LEAD = 0.42; // the dot's place across the view while a loop flows by
 const EASE = 0.2; // how fast lines follow an edit (lower = softer, more "lag")
 const INTENSITY = { off: 0, soft: 0.55, full: 1 };
 
@@ -65,6 +65,10 @@ export class Roll {
     this.dirty = true;
     this.disp = new WeakMap(); // note -> eased {s, l, p} for the lines view
     this.amb = new Ambient();
+    this.lap = null; // the Melodi loop { a, b, len } while it flows by in the lines view, else null
+    this.lead = 0; // where the playing dot sits across the view (0 left .. 1 right)
+    this.played = 0; // steps heard since play started: the trail is never longer
+    this.clock = null; // { pos, at }: evened-out playhead, see smooth()
     this.lastStep = null;
     this.fresh = new Set(); // notes that just started (spark on their dot)
     this.fft = null;
@@ -125,7 +129,7 @@ export class Roll {
     this.syncHdr();
     const hv = this.hover;
     if (!hv || hv.x <= GUT || hv.y <= HDR) return null;
-    return { step: Math.max(0, Math.floor(this.stepAt(hv.x))), pitch: Math.max(12, Math.min(115, this.pitchAt(hv.y))) };
+    return { step: Math.max(0, Math.floor(this.wrap(this.stepAt(hv.x)))), pitch: Math.max(12, Math.min(115, this.pitchAt(hv.y))) };
   }
   // Where pasted clips land (Şarkı): the step and lane under the mouse on the clip lanes, or null.
   laneSpot() {
@@ -190,12 +194,18 @@ export class Roll {
   }
 
   // Called every frame with the playhead position (null when stopped).
-  setPos(pos) {
-    const app = this.app;
-    if (pos !== this.pos) {
-      this.pos = pos;
+  setPos(raw) {
+    const app = this.app, was = this.pos;
+    this.pos = raw; // decides the view (Otomatik shows the lines while playing)
+    this.lap = this.lapNow();
+    const pos = this.flowing ? this.smooth(raw) : raw;
+    if (pos == null || was == null) this.played = 0;
+    else { const d = pos - was; this.played += d < 0 && this.lap ? d + this.lap.len : Math.max(0, d); }
+    this.pos = pos;
+    if (pos !== was) {
       this.dirty = true;
-      if (pos != null && app.settings.follow && !this.drag) {
+      if (this.lap) this.flowTo(pos);
+      else if (pos != null && app.settings.follow && !this.drag) {
         const total = app.p.bars * 16;
         this.x0t = Math.max(0, Math.min(pos - this.visSteps * 0.3, Math.max(0, total - this.visSteps * 0.6)));
         this.x0 = this.x0t;
@@ -203,7 +213,7 @@ export class Roll {
     }
     // ease the view toward its target framing
     const tv = this.flowing ? this.linesView() : this.edit;
-    const dr = tv.row - this.row, dt = tv.top - this.top, dx = this.x0t - this.x0;
+    const dr = tv.row - this.row, dt = tv.top - this.top, dx = this.lap ? 0 : this.x0t - this.x0;
     if (Math.abs(dr) > 0.01 || Math.abs(dt) > 0.01 || Math.abs(dx) > 0.002) {
       this.row += dr * 0.2; this.top += dt * 0.2; this.x0 += dx * 0.25;
       if (Math.abs(dr) < 0.02) this.row = tv.row;
@@ -235,6 +245,44 @@ export class Roll {
       this.lastStep = null;
       if (this.amb.busy) { this.amb.step(0); this.dirty = true; }
     }
+  }
+
+  // Melodi repeats, so while it plays the lines view shows no beginning and no end: the loop
+  // comes by again and again. (Şarkı plays once; a start point before the loop plays up to it.)
+  lapNow() {
+    const app = this.app, pos = this.pos;
+    if (pos == null || !this.flowing || this.song) return null;
+    const total = app.p.bars * 16, L = app.transport?.loop || (app.p.loop?.on && app.p.loop) || { a: 0, b: total };
+    const a = L.a < total ? L.a : 0, b = Math.min(L.b, total);
+    return pos >= a && pos < b + 1 ? { a, b, len: b - a } : null;
+  }
+  // A step number anywhere on the endless ruler -> the same step inside the loop.
+  wrap(s) { const L = this.lap; return L ? L.a + ((((s - L.a) % L.len) + L.len) % L.len) : s; }
+
+  // The audio clock moves in small jumps and swing bends it; lines move at an even speed and
+  // only lean toward it. A jump (seek, a loop edge being dragged) is taken as it is.
+  smooth(raw) {
+    const now = performance.now(), c = this.clock, sd = this.app.transport?.queue[0]?.sd;
+    if (raw == null || !sd) { this.clock = null; return raw; }
+    const dt = c ? (now - c.at) / 1000 : 1, len = this.lap?.len;
+    let pos = raw;
+    if (dt < 0.25) {
+      const guess = c.pos + dt / sd;
+      let off = raw - guess;
+      if (len) off -= Math.round(off / len) * len;
+      if (Math.abs(off) < 1.5) pos = this.wrap(guess + off * (1 - Math.exp(-dt * 6)));
+    }
+    this.clock = { pos, at: now };
+    return pos;
+  }
+  // Keep the dot in its place and let the loop flow past it; it glides there after play starts.
+  flowTo(pos) {
+    if (this.drag && ['cursor', 'ruler', 'loopEdge'].includes(this.drag.type)) { this.held = true; return; } // the ruler holds still under the mouse
+    if (this.played === 0 || this.held) this.lead = clamp01((pos - this.x0) / this.visSteps);
+    this.held = false;
+    this.lead += (LEAD - this.lead) * 0.05;
+    this.x0 = pos - this.visSteps * this.lead;
+    this.x0t = Math.max(0, this.x0);
   }
 
   stepVisual(s) {
@@ -278,6 +326,7 @@ export class Roll {
 
   // ---- note groups: one frame each, moved as a whole and stretched by the right edge ----
   frames() {
+    if (this.lap) return []; // a flowing loop is for watching: no frames over it
     const out = new Map(), active = this.app.track;
     for (const t of this.app.p.tracks) {
       if (t.kind !== 'synth') continue;
@@ -370,7 +419,7 @@ export class Roll {
       if (x < GUT) return;
       if (y < RULER) { this.rulerDown(e, x, y); return; }
       if (y >= CHORD_END) { this.beatDown(e, x, y); return; }
-      const bar = Math.floor(this.stepAt(x) / 16);
+      const bar = Math.floor(this.wrap(this.stepAt(x)) / 16);
       if (bar < 0 || bar >= app.p.bars) return;
       app.openChordPicker(bar, e.clientX, e.clientY);
       return;
@@ -450,7 +499,8 @@ export class Roll {
   // click: move the start point · drag the white marker: move it · drag elsewhere: draw a loop
   // drag a loop edge: resize it · right click: loop menu
   rulerDown(e, x, y) {
-    const app = this.app, L = app.p.loop;
+    const app = this.app, L = app.p.loop, lap = this.lap;
+    if (lap) this.x0 -= Math.floor((this.stepAt(x) - lap.a) / lap.len) * lap.len; // work on the pass that was clicked
     if (e.button === 2) { app.openLoopMenu?.(e.clientX, e.clientY, Math.max(1, Math.floor(this.stepAt(x) / 16) + 1)); return; }
     if (e.button !== 0) return;
     const edge = L && (Math.abs(x - this.X(L.a)) <= 6 ? 'a' : Math.abs(x - this.X(L.b)) <= 6 ? 'b' : null);
@@ -588,11 +638,15 @@ export class Roll {
   }
 
   // ---- lines view editing: reshape only ----
-  half(n) { const d = this.D(n); return Math.min(d.l * 0.5, HALF_MAX); }
   yOf(p) { return this.Y(p) + this.row / 2; }
 
   lineHit(x, y) {
-    const app = this.app;
+    let hit = null;
+    this.eachLap(() => { hit ||= this.lineHitHere(x, y); });
+    return hit;
+  }
+  lineHitHere(x, y) {
+    const app = this.app, L = this.lap;
     const tracks = app.p.tracks.filter((t) => t.kind === 'synth' && t.notes.length);
     tracks.sort((a, b) => (b === app.track) - (a === app.track));
     const R = 9;
@@ -600,15 +654,16 @@ export class Roll {
       for (const t of tracks) {
         const ch = this.chains(t);
         for (const n of t.notes) {
+          if (L && (n.s < L.a || n.s >= L.b)) continue;
           const d = this.D(n);
-          const xs = this.X(d.s), xe = this.X(d.s + d.l), yn = this.yOf(d.p);
+          const xs = this.X(d.s), xe = this.X(this.endOf(n)), yn = this.yOf(d.p);
           if (xe < GUT || xs > this.w) continue;
           const m = ch.next.get(n), pv = ch.prev.get(n);
           if (pass === 'corner') {
             if (m) {
               const wa = this.half(n) * this.pps, wb = this.half(m) * this.pps, ym = this.yOf(this.D(m).p);
               if (x >= xe - wa - 2 && x <= xe + wb + 2) {
-                const cy = yn + (ym - yn) * ease((x - (xe - wa)) / (wa + wb || 1));
+                const cy = this.yOf(this.bend(n, m, ch).at((x - (xe - wa)) / this.pps));
                 if (Math.abs(y - cy) < R && (ym !== yn || Math.abs(x - xe) < 8)) return { kind: 'corner', t, n, T: n.s + n.l, cx: xe, cy: (yn + ym) / 2 };
               }
             } else if (Math.abs(x - xe) < 8 && Math.abs(y - yn) < R) return { kind: 'end', t, n, cx: xe, cy: yn };
@@ -648,7 +703,7 @@ export class Roll {
         this.dirty = true;
         return;
       }
-      if (e.button === 0 && this.nearMark(x)) { this.startCursorDrag(); return; }
+      if (e.button === 0 && this.pos == null && this.nearMark(x)) { this.startCursorDrag(); return; }
       this.drag = { type: 'pan', sx: x, sy: y, ox: this.x0t, ot: this.linesView().top, moved: false };
       this.cv.style.cursor = 'grabbing';
       return;
@@ -757,7 +812,7 @@ export class Roll {
       else if (this.flowing) {
         const hit = this.lineHit(x, y);
         this.lineHover = hit;
-        cur = this.frameEdge(x, y, hit) ? 'ew-resize' : hit?.n.g ? 'move' : !hit ? (this.inSelBox(x, y) ? 'move' : this.nearMark(x) ? 'ew-resize' : 'grab') : hit.kind === 'pitch' ? (this.sel.has(hit.n) && this.sel.size > 1 ? 'move' : 'ns-resize') : 'ew-resize';
+        cur = this.frameEdge(x, y, hit) ? 'ew-resize' : hit?.n.g ? 'move' : !hit ? (this.inSelBox(x, y) ? 'move' : this.pos == null && this.nearMark(x) ? 'ew-resize' : 'grab') : hit.kind === 'pitch' ? (this.sel.has(hit.n) && this.sel.size > 1 ? 'move' : 'ns-resize') : 'ew-resize';
       } else {
         const hit = this.noteAt(x, y);
         cur = app.track.kind === 'synth' && this.frameEdge(x, y, hit) ? 'ew-resize' : hit ? (hit.edge ? 'ew-resize' : 'grab') : app.track.kind === 'synth' && this.inSelBox(x, y) ? 'move'
@@ -872,7 +927,7 @@ export class Roll {
         const size = stretchPlan(d.notes, d.len)?.size ?? d.len;
         for (const k of [0.5, 1, 1.5, 2, 3, 4]) if (Number.isInteger(size * k)) t.add(d.s0 + size * k); // clean sizes: the rhythm stays exact
       } else if (d.type === 'resize') { const a = d.orig.find((o) => o.n === d.anchor); edges = a ? [a.s + a.l] : []; } else {
-        const m0 = this.stepAt(d.sx);
+        const m0 = this.wrap(this.stepAt(d.sx));
         let lo = Infinity, hi = -Infinity, near = null;
         for (const o of d.orig) {
           lo = Math.min(lo, o.s); hi = Math.max(hi, o.s + o.l);
@@ -900,7 +955,7 @@ export class Roll {
   // Thin cyan line where the magnet holds the dragged note, with a small mark at each end.
   drawSnap() {
     const s = this.drag?.snap;
-    if (s == null) return;
+    if (s == null || this.lap) return;
     const g = this.g, x = Math.round(this.X(s)), y0 = HDR, y1 = this.h;
     if (x < GUT || x > this.w) return;
     g.fillStyle = 'rgba(63,224,232,0.18)';
@@ -912,7 +967,7 @@ export class Roll {
 
   // The box around 2+ selected notes, in screen pixels (lines view: around the lines).
   selBox() {
-    if (this.sel.size < 2) return null;
+    if (this.sel.size < 2 || this.lap) return null;
     let s0 = Infinity, s1 = -Infinity, p0 = 127, p1 = 0;
     for (const n of this.sel) {
       const q = this.flowing ? this.D(n) : n;
@@ -1046,7 +1101,8 @@ export class Roll {
   // out, before they crowd into a haze.
   drawColumns(strong) {
     const g = this.g, total = this.app.p.bars * 16, pps = this.pps;
-    const s0 = Math.max(0, Math.floor(this.x0)), s1 = Math.min(total, Math.ceil(this.x0 + this.visSteps));
+    const L = this.lap || { a: 0, b: total + 1 };
+    const s0 = Math.max(L.a, Math.floor(this.x0)), s1 = Math.min(L.b - 1, Math.ceil(this.x0 + this.visSteps));
     const beatA = strong ? 0.075 * clamp01((pps * 4 - 14) / 26) : 0; // beats 14..40 px apart
     const stepA = strong ? 0.035 * clamp01((pps - 9) / 9) : 0; // steps 9..18 px apart
     // bars squeezed together: every 4th (16th, ...) one stays strong, the rest fade, then go
@@ -1054,7 +1110,7 @@ export class Roll {
     while (per * pps < 22) per *= 4;
     const dense = per > 16, faint = pps * 16 >= 5;
     const inc = beatA < 0.004 && stepA < 0.004 ? 16 : 1;
-    for (let s = Math.floor(s0 / inc) * inc; s <= s1; s += inc) {
+    for (let s = Math.ceil(s0 / inc) * inc; s <= s1; s += inc) {
       const x = Math.round(this.X(s));
       if (s % 16 === 0) {
         const major = !dense || s % per === 0;
@@ -1183,10 +1239,12 @@ export class Roll {
   }
 
   // ---------- lines view ----------
-  // Link each note to the note it glides into (same voice index in the next chord).
+  // Link each note to the note it glides into (same voice index in the next chord). While a
+  // Melodi loop flows, its last notes glide into the first ones of the next pass.
   chains(t) {
-    const groups = new Map();
+    const L = this.lap, groups = new Map();
     for (const n of t.notes) {
+      if (L && (n.s < L.a || n.s >= L.b)) continue;
       if (!groups.has(n.s)) groups.set(n.s, []);
       groups.get(n.s).push(n);
     }
@@ -1194,7 +1252,7 @@ export class Roll {
     const next = new Map(), prev = new Map();
     for (const [s, arr] of groups) {
       arr.forEach((n, i) => {
-        const nxt = groups.get(s + n.l);
+        const over = L && s + n.l >= L.b, nxt = groups.get(over ? L.a : s + n.l);
         if (!nxt) return;
         const j = arr.length === 1 ? nearest(nxt, n.p) : Math.round((i * (nxt.length - 1)) / (arr.length - 1));
         const m = nxt[j];
@@ -1205,42 +1263,63 @@ export class Roll {
     return { next, prev };
   }
 
+  // A line is flat in the middle of a long note and one curve from there to the middle of the
+  // next. Where a run keeps climbing (or falling) through short notes it goes straight on
+  // through them instead of stopping at each one, so it reads as one smooth sweep.
+  endOf(n) { const d = this.D(n), e = d.s + d.l; return this.lap ? Math.min(e, this.lap.b) : e; }
+  half(n) { const d = this.D(n); return Math.min((this.endOf(n) - d.s) * 0.5, HALF_MAX); }
+  slope(n, m) { return (this.D(m).p - this.D(n).p) / (this.half(n) + this.half(m) || 1); } // pitch per step
+  tangent(n, ch) {
+    const p = ch.prev.get(n), m = ch.next.get(n), d = this.D(n);
+    if (!p || !m || this.endOf(n) - d.s > 2 * HALF_MAX + 0.01) return 0;
+    const a = this.slope(p, n), b = this.slope(n, m);
+    return a * b <= 0 ? 0 : (2 * a * b) / (a + b);
+  }
+  // The curve from n into the next note m: pitch at `at` steps after the curve starts.
+  bend(n, m, ch) {
+    const w = this.half(n) + this.half(m), p0 = this.D(n).p, p1 = this.D(m).p, t0 = this.tangent(n, ch) * w, t1 = this.tangent(m, ch) * w;
+    return {
+      w, p0, p1, t0, t1,
+      at: (x) => { const u = clamp01(w ? x / w : 1), v = u * u, c = v * u; return p0 * (2 * c - 3 * v + 1) + t0 * (c - 2 * v + u) + p1 * (3 * v - 2 * c) + t1 * (c - v); },
+    };
+  }
+
+  // Runs fn once for every pass of the loop that is on screen, with the view shifted to it.
+  // Outside a flowing loop: once, as it is.
+  eachLap(fn) {
+    const L = this.lap;
+    if (!L) { fn(0); return; }
+    const x0 = this.x0, k0 = Math.floor((x0 - L.a) / L.len), k1 = Math.min(k0 + 400, Math.floor((x0 + this.visSteps - L.a) / L.len));
+    for (let k = k0; k <= k1; k++) { this.x0 = x0 - k * L.len; fn(k); }
+    this.x0 = x0;
+  }
+
+  // The lines of a channel (only: just this note's own piece) as one path.
   flowPath(t, ch, only) {
-    const path = new Path2D(), pps = this.pps;
-    const minX = GUT - 200, maxX = this.w + 200;
-    for (const head of only ? [only] : t.notes) {
-      if (!only && ch.prev.has(head)) continue;
-      let n = head, d = this.D(n), yn = this.yOf(d.p);
-      let started = false;
-      for (let guard = 0; guard < 4096; guard++) {
-        const xs = this.X(d.s), xe = this.X(d.s + d.l);
-        const m = ch.next.get(n);
-        if (xe < minX && m) { n = m; d = this.D(n); yn = this.yOf(d.p); continue; }
-        if (!started) {
-          const pv = only ? ch.prev.get(n) : null;
-          path.moveTo(Math.max(xs + (pv ? this.half(n) * pps : 0), minX), yn);
-          started = true;
-        }
-        if (!m) { path.lineTo(xe, yn); break; }
-        const wa = this.half(n) * pps, wb = this.half(m) * pps, ym = this.yOf(this.D(m).p);
-        path.lineTo(xe - wa, yn);
-        if (only) break;
-        if (Math.abs(ym - yn) < 0.01) path.lineTo(xe + wb, ym);
-        else for (let k = 1; k <= 14; k++) { const u = k / 14; path.lineTo(xe - wa + (wa + wb) * u, yn + (ym - yn) * ease(u)); }
-        if (xe > maxX) break;
-        n = m; d = this.D(n); yn = ym;
+    const path = new Path2D(), pps = this.pps, L = this.lap;
+    this.eachLap(() => {
+      for (const n of only ? [only] : t.notes) {
+        if (L && (n.s < L.a || n.s >= L.b)) continue;
+        const d = this.D(n), m = ch.next.get(n), h = this.half(n), e = this.endOf(n);
+        const xs = this.X(d.s + (ch.prev.has(n) ? h : 0)), xe = this.X(e - (m ? h : 0));
+        if (xe + 2 * HALF_MAX * pps < GUT - 20 || xs > this.w + 20) continue;
+        const y = this.yOf(d.p);
+        path.moveTo(xs, y);
+        path.lineTo(Math.max(xs, xe), y);
+        if (!m || only) continue;
+        const b = this.bend(n, m, ch), dx = (b.w * pps) / 3;
+        path.bezierCurveTo(xe + dx, this.yOf(b.p0 + b.t0 / 3), xe + 2 * dx, this.yOf(b.p1 - b.t1 / 3), xe + 3 * dx, this.yOf(b.p1));
       }
-    }
+    });
     return path;
   }
 
   // y of a sounding note's line at the playhead (follows the glide, so dots never jump)
   yAt(n, ch, pos) {
-    const d = this.D(n), yn = this.yOf(d.p), e = d.s + d.l;
-    const m = ch.next.get(n), p = ch.prev.get(n);
-    if (m && pos > e - this.half(n)) return yn + (this.yOf(this.D(m).p) - yn) * ease((pos - (e - this.half(n))) / (this.half(n) + this.half(m)));
-    if (p && pos < d.s + this.half(n)) { const yp = this.yOf(this.D(p).p); return yp + (yn - yp) * ease((pos - (d.s - this.half(p))) / (this.half(p) + this.half(n))); }
-    return yn;
+    const d = this.D(n), e = this.endOf(n), m = ch.next.get(n), p = ch.prev.get(n), h = this.half(n);
+    if (m && pos > e - h) return this.yOf(this.bend(n, m, ch).at(pos - (e - h)));
+    if (p && pos < d.s + h) return this.yOf(this.bend(p, n, ch).at(pos - d.s + this.half(p)));
+    return this.yOf(d.p);
   }
 
   drawLines(lo, hi) {
@@ -1249,14 +1328,14 @@ export class Roll {
     const bassT = app.p.tracks.find((t) => t.id === 'bass');
     if (I > 0) this.amb.draw(g, { x: GUT, y: HDR, w: this.w - GUT, h: this.h - HDR }, (pos ?? 0) / 4, playing, I, { bass: bassT?.color || '#ff5d7d' });
     else if (app.settings.grid) this.drawRows(lo, hi);
-    this.drawColumns(app.settings.grid);
+    if (!playing || !I) this.eachLap(() => this.drawColumns(app.settings.grid)); // playing over the backdrop: just the lines
     const synths = app.p.tracks.filter((t) => t.kind === 'synth' && t.notes.length);
     const active = app.track;
     const chains = new Map(synths.map((t) => [t, this.chains(t)]));
     for (const t of synths) if (t !== active) this.drawFlow(t, chains.get(t), t.mute ? 0.15 : 0.6);
     if (chains.has(active)) this.drawFlow(active, chains.get(active), active.mute ? 0.2 : 1);
     if (this.song) this.drawPastEnd(); // a Melodi loop never ends: no dark "after the end" here
-    this.drawLoopArea();
+    if (!this.lap) this.drawLoopArea();
 
     // selected lines: white core with the channel's glow
     if (this.sel.size) {
@@ -1280,7 +1359,7 @@ export class Roll {
         const path = this.flowPath(hl.t, chains.get(hl.t), hl.n);
         g.strokeStyle = rgba(hl.t.color, 0.35); g.lineWidth = 12; g.stroke(path);
         g.strokeStyle = '#fff'; g.lineWidth = 2.5; g.stroke(path);
-      } else if (hl.cx != null) {
+      } else if (hl.cx != null && !this.lap) {
         g.fillStyle = rgba(hl.t.color, 0.3);
         g.beginPath(); g.arc(hl.cx, hl.cy, 11, 0, Math.PI * 2); g.fill();
         g.fillStyle = '#fff';
@@ -1289,43 +1368,55 @@ export class Roll {
     }
 
     if (playing) {
-      const x = this.X(pos);
-      const grd = g.createLinearGradient(0, HDR, 0, this.h);
-      grd.addColorStop(0, 'rgba(255,255,255,0.85)');
-      grd.addColorStop(1, 'rgba(255,255,255,0.1)');
-      g.fillStyle = grd;
-      g.fillRect(Math.round(x), HDR, 1.5, this.h - HDR);
-      const dots = [];
+      if (I > 0) this.drawHaze();
+      const x = this.X(pos), L = this.lap, dots = [];
       for (const t of synths) {
         if (t.mute) continue;
         const ch = chains.get(t);
-        for (const n of t.notes) if (n.s <= pos && pos < n.s + n.l) dots.push({ n, t, y: this.yAt(n, ch, pos) });
+        for (const n of t.notes) if (n.s <= pos && pos < n.s + n.l && !(L && n.s < L.a)) dots.push({ n, t, y: this.yAt(n, ch, pos) });
       }
       dots.sort((a, b) => a.y - b.y);
       let lastY = -99;
       g.font = `600 12px ${FONT}`;
       for (const { n, t, y } of dots) {
         if (this.fresh.has(n) && I > 0) this.amb.spark(x, y, t.color, t.id === 'bass' ? 10 : 6, t.id === 'bass' ? 1.3 : 1);
-        g.fillStyle = rgba(t.color, 0.22);
-        g.beginPath(); g.arc(x, y, 8, 0, Math.PI * 2); g.fill();
-        g.fillStyle = t.color;
-        g.beginPath(); g.arc(x, y, 3.6, 0, Math.PI * 2); g.fill();
-        if (y - lastY > 13) { g.fillText(midiName(n.p, app.flat), x + 11, y + 4); lastY = y; }
+        const hit = Math.exp(-(pos - n.s) * 0.8), R = 16 + 16 * hit; // flares up as its note starts
+        const glow = g.createRadialGradient(x, y, 0, x, y, R);
+        glow.addColorStop(0, rgba(t.color, 0.5 + 0.35 * hit));
+        glow.addColorStop(1, rgba(t.color, 0));
+        g.fillStyle = glow;
+        g.fillRect(x - R, y - R, R * 2, R * 2);
+        g.fillStyle = '#fff';
+        g.beginPath(); g.arc(x, y, 3 + 1.4 * hit, 0, Math.PI * 2); g.fill();
+        if (y - lastY > 13) { g.fillStyle = rgba(t.color, 0.9); g.fillText(midiName(n.p, app.flat), x + 13, y - 9); lastY = y; }
       }
       this.fresh.clear();
     }
     if (I > 0) this.amb.drawSparks(g);
-    if (active.kind === 'voice') this.drawTake(active);
+    if (active.kind === 'voice') { if (app.voice?.take) this.eachLap(() => this.drawTake(active)); else this.drawTake(active); }
     this.drawGroups();
     this.drawSnap();
     this.drawSelBox();
     this.drawBand();
     this.drawCursorLine();
+    if (this.lap) return;
     if (this.sel.size > 1) this.drawSelInfo();
     else if (!playing && !this.drag && !this.hover) {
       g.fillStyle = 'rgba(255,255,255,0.35)';
       g.font = `500 11px ${FONT}`;
       g.fillText('Çizgiyi yukarı/aşağı, kıvrımları sağa/sola çek · Ctrl+tık / Ctrl+sürükle: seç · boş yeri sürükle: kaydır · Ctrl+tekerlek: yakınlaştır', GUT + 12, this.h - 12);
+    }
+  }
+
+  // Lines come out of the dark on one side and sink back into it on the other.
+  drawHaze() {
+    const g = this.g, w = Math.min(160, (this.w - GUT) * 0.2);
+    for (const [x0, x1] of [[GUT, GUT + w], [this.w, this.w - w]]) {
+      const s = g.createLinearGradient(x0, 0, x1, 0);
+      s.addColorStop(0, 'rgba(7,6,13,0.92)');
+      s.addColorStop(1, 'rgba(7,6,13,0)');
+      g.fillStyle = s;
+      g.fillRect(Math.min(x0, x1), HDR, w, this.h - HDR);
     }
   }
 
@@ -1339,34 +1430,28 @@ export class Roll {
       g.strokeStyle = rgba(t.color, 0.9 * alpha); g.lineWidth = 2.4; g.stroke(path);
       return;
     }
-    const px = this.X(pos);
-    // ahead: faint dotted guide that fades to the right
-    g.save();
-    g.beginPath(); g.rect(px, HDR, this.w - px, this.h - HDR); g.clip();
-    const fg = g.createLinearGradient(px, 0, this.w, 0);
-    fg.addColorStop(0, rgba(t.color, 0.45 * alpha));
-    fg.addColorStop(1, rgba(t.color, 0.04 * alpha));
-    g.strokeStyle = fg;
-    g.setLineDash([2, 6]);
-    g.lineWidth = 1.4; g.stroke(path);
-    g.restore();
-    // behind: a comet trail that slowly dies out
-    const len = ({ short: 0.16, mid: 0.32, long: 0.6 }[this.app.settings.trail] ?? 0.32) * (this.w - GUT);
+    const px = this.X(pos), W = this.w - GUT;
+    const fade = (x0, x1, stops) => { const s = g.createLinearGradient(x0, 0, x1, 0); for (const [at, a] of stops) s.addColorStop(at, rgba(t.color, a * alpha)); return s; };
+    const part = (x0, x1, strokes) => {
+      if (x1 <= x0) return;
+      g.save();
+      g.beginPath(); g.rect(x0, HDR, x1 - x0, this.h - HDR); g.clip();
+      for (const [width, style] of strokes) { g.lineWidth = width; g.strokeStyle = style; g.stroke(path); }
+      g.restore();
+    };
+    // ahead: comes out of the haze on the right and brightens on its way to the dot
+    part(Math.max(GUT, px), this.w, [
+      [7, fade(px, this.w, [[0, 0.1], [0.5, 0.05], [0.95, 0]])],
+      [1.8, fade(px, this.w, [[0, 0.62], [0.35, 0.34], [0.95, 0]])],
+    ]);
+    // behind: a glowing trail that slowly dies out (never longer than what has been played)
+    const len = Math.min(({ short: 0.16, mid: 0.32, long: 0.6 }[this.app.settings.trail] ?? 0.32) * W, this.played * this.pps);
     const x0 = px - len;
-    g.save();
-    g.beginPath(); g.rect(Math.max(GUT, x0), HDR, px - Math.max(GUT, x0), this.h - HDR); g.clip();
-    const glow = g.createLinearGradient(x0, 0, px, 0);
-    glow.addColorStop(0, rgba(t.color, 0));
-    glow.addColorStop(0.7, rgba(t.color, 0.08 * alpha));
-    glow.addColorStop(1, rgba(t.color, 0.32 * alpha));
-    g.strokeStyle = glow; g.lineWidth = 11; g.stroke(path);
-    const core = g.createLinearGradient(x0, 0, px, 0);
-    core.addColorStop(0, rgba(t.color, 0));
-    core.addColorStop(0.55, rgba(t.color, 0.45 * alpha));
-    core.addColorStop(1, rgba(t.color, alpha));
-    g.strokeStyle = core; g.lineWidth = 2.6; g.stroke(path);
-    g.restore();
-    g.setLineDash([]);
+    if (len > 1) part(Math.max(GUT, x0), px, [
+      [20, fade(x0, px, [[0, 0], [0.5, 0.03], [1, 0.13]])],
+      [9, fade(x0, px, [[0, 0], [0.6, 0.1], [1, 0.34]])],
+      [2.8, fade(x0, px, [[0, 0], [0.4, 0.4], [1, 1]])],
+    ]);
   }
 
   drawTake(tr) {
@@ -1440,70 +1525,71 @@ export class Roll {
     g.fillStyle = 'rgba(255,255,255,0.06)';
     g.fillRect(0, HDR - 1, this.w, 1);
     g.fillRect(GUT, 22, this.w - GUT, 1);
-    const loop = app.transport?.loop;
-    if (loop) {
-      const a = Math.max(GUT, this.X(loop.a)), b = Math.min(this.w, this.X(loop.b));
-      if (b > a) {
-        g.fillStyle = app.rec?.on ? 'rgba(255,77,94,0.22)' : 'rgba(255,79,176,0.14)';
-        g.fillRect(a, 0, b - a, RULER);
+    const loop = app.transport?.loop, hv = this.hover, lap = this.lap;
+    this.eachLap((k) => {
+      if (loop) {
+        const a = Math.max(GUT, this.X(loop.a)), b = Math.min(this.w, this.X(loop.b));
+        if (b > a) {
+          g.fillStyle = app.rec?.on ? 'rgba(255,77,94,0.22)' : 'rgba(255,79,176,0.14)';
+          g.fillRect(a, 0, b - a, RULER);
+        }
+      } else if (p.loop) { // play loop drawn on the ruler
+        const L = p.loop, xa = this.X(L.a), xb = this.X(Math.min(L.b, total));
+        const a = Math.max(GUT, xa), b = Math.min(this.w, xb);
+        if (b > a) {
+          g.fillStyle = L.on ? 'rgba(63,224,232,0.2)' : 'rgba(255,255,255,0.05)';
+          g.fillRect(a, 0, b - a, RULER);
+          g.fillStyle = L.on ? LOOP_C : 'rgba(255,255,255,0.28)';
+          if (xa >= GUT) g.fillRect(xa, 0, 2, RULER);
+          if (xb <= this.w) g.fillRect(xb - 2, 0, 2, RULER);
+        }
       }
-    } else if (p.loop) { // play loop drawn on the ruler
-      const L = p.loop, xa = this.X(L.a), xb = this.X(Math.min(L.b, total));
-      const a = Math.max(GUT, xa), b = Math.min(this.w, xb);
-      if (b > a) {
-        g.fillStyle = L.on ? 'rgba(63,224,232,0.2)' : 'rgba(255,255,255,0.05)';
-        g.fillRect(a, 0, b - a, RULER);
-        g.fillStyle = L.on ? LOOP_C : 'rgba(255,255,255,0.28)';
-        if (xa >= GUT) g.fillRect(xa, 0, 2, RULER);
-        if (xb <= this.w) g.fillRect(xb - 2, 0, 2, RULER);
+      const curBar = this.pos != null && !k ? Math.floor(this.pos / 16) : -1;
+      const s0 = Math.max(0, Math.floor(this.x0)), s1 = Math.ceil(this.x0 + this.visSteps);
+      const bw = 16 * this.pps;
+      // zoomed far out: number every 2nd/4th/... bar so the labels don't run into each other
+      const room = total > 99 * 16 ? 32 : 26; // 3-digit bar numbers need a little more
+      const every = bw >= room ? 1 : 2 ** Math.ceil(Math.log2(room / bw));
+      for (let b = Math.floor(s0 / 16); b * 16 <= Math.min(s1, total - 1); b++) {
+        const x = this.X(b * 16);
+        if (x + bw < GUT || (lap && (b * 16 < lap.a || b * 16 >= lap.b))) continue;
+        if (bw < 8 && b % every !== 0 && b !== curBar && !p.chords[b]) continue; // nothing to draw
+        g.save();
+        g.beginPath(); g.rect(GUT, 0, this.w - GUT, HDR); g.clip();
+        if (hv && hv.y < CHORD_END && hv.x >= x && hv.x < x + bw) {
+          g.fillStyle = 'rgba(255,255,255,0.05)';
+          g.fillRect(x, hv.y < 22 ? 0 : 22, bw, hv.y < 22 ? 22 : CHORD_END - 22);
+        }
+        if (b % every === 0 || b === curBar) {
+          g.fillStyle = b === curBar ? '#ff7ac8' : '#7d7895';
+          g.font = `600 11px ${FONT}`;
+          g.fillText(String(b + 1), x + (bw < 20 ? 2 : 6), 15);
+        }
+        const c = p.chords[b];
+        const ch = resolveChord(p, c);
+        if (bw < 34) { // too narrow for chord names: a small mark where there is one
+          if (ch) { g.fillStyle = b === curBar ? '#fff' : '#8d86a8'; g.fillRect(x + 2, 36, Math.max(2, bw - 4), 3); }
+        } else if (ch) {
+          g.fillStyle = b === curBar ? '#ffffff' : '#d9d4ee';
+          g.font = `600 15px ${FONT}`;
+          const label = chordLabel(ch, app.flat);
+          g.fillText(label, x + 6, 42);
+          const lw = g.measureText(label).width;
+          g.fillStyle = '#6f6a88';
+          g.font = `500 10px ${FONT}`;
+          g.fillText(chordRoman(c, ch), x + 12 + lw, 42);
+        } else if (bw >= 52) {
+          g.fillStyle = '#4b4662';
+          g.font = `500 12px ${FONT}`;
+          g.fillText('+ akor', x + 6, 41);
+        }
+        if (b % every === 0 || bw >= 8) {
+          g.fillStyle = 'rgba(255,255,255,0.1)';
+          g.fillRect(Math.round(x), 0, 1, CHORD_END);
+        }
+        g.restore();
       }
-    }
-    const curBar = this.pos != null ? Math.floor(this.pos / 16) : -1;
-    const hv = this.hover;
-    const s0 = Math.max(0, Math.floor(this.x0)), s1 = Math.ceil(this.x0 + this.visSteps);
-    const bw = 16 * this.pps;
-    // zoomed far out: number every 2nd/4th/... bar so the labels don't run into each other
-    const room = total > 99 * 16 ? 32 : 26; // 3-digit bar numbers need a little more
-    const every = bw >= room ? 1 : 2 ** Math.ceil(Math.log2(room / bw));
-    for (let b = Math.floor(s0 / 16); b * 16 <= Math.min(s1, total - 1); b++) {
-      const x = this.X(b * 16);
-      if (x + bw < GUT) continue;
-      if (bw < 8 && b % every !== 0 && b !== curBar && !p.chords[b]) continue; // nothing to draw
-      g.save();
-      g.beginPath(); g.rect(GUT, 0, this.w - GUT, HDR); g.clip();
-      if (hv && hv.y < CHORD_END && hv.x >= x && hv.x < x + bw) {
-        g.fillStyle = 'rgba(255,255,255,0.05)';
-        g.fillRect(x, hv.y < 22 ? 0 : 22, bw, hv.y < 22 ? 22 : CHORD_END - 22);
-      }
-      if (b % every === 0 || b === curBar) {
-        g.fillStyle = b === curBar ? '#ff7ac8' : '#7d7895';
-        g.font = `600 11px ${FONT}`;
-        g.fillText(String(b + 1), x + (bw < 20 ? 2 : 6), 15);
-      }
-      const c = p.chords[b];
-      const ch = resolveChord(p, c);
-      if (bw < 34) { // too narrow for chord names: a small mark where there is one
-        if (ch) { g.fillStyle = b === curBar ? '#fff' : '#8d86a8'; g.fillRect(x + 2, 36, Math.max(2, bw - 4), 3); }
-      } else if (ch) {
-        g.fillStyle = b === curBar ? '#ffffff' : '#d9d4ee';
-        g.font = `600 15px ${FONT}`;
-        const label = chordLabel(ch, app.flat);
-        g.fillText(label, x + 6, 42);
-        const lw = g.measureText(label).width;
-        g.fillStyle = '#6f6a88';
-        g.font = `500 10px ${FONT}`;
-        g.fillText(chordRoman(c, ch), x + 12 + lw, 42);
-      } else if (bw >= 52) {
-        g.fillStyle = '#4b4662';
-        g.font = `500 12px ${FONT}`;
-        g.fillText('+ akor', x + 6, 41);
-      }
-      if (b % every === 0 || bw >= 8) {
-        g.fillStyle = 'rgba(255,255,255,0.1)';
-        g.fillRect(Math.round(x), 0, 1, CHORD_END);
-      }
-      g.restore();
-    }
+    });
     // the end: drag its flag in the ruler to end the song (or loop) on any bar
     const xe = this.X(total);
     if (this.song && xe >= GUT && xe <= this.w + 1) {
@@ -1528,7 +1614,7 @@ export class Roll {
     if (this.song) { g.fillStyle = '#9a86e0'; g.fillText('BEAT/SES', 8, CHORD_END + 19); }
     // start point: solid while stopped (or being dragged), faint while the playhead runs
     const cx = this.X(this.cursor), grab = this.drag?.type === 'cursor';
-    if (cx >= GUT - 1) {
+    if (cx >= GUT - 1 && (grab || !lap)) {
       g.fillStyle = this.pos == null || grab ? '#fff' : 'rgba(255,255,255,0.35)';
       g.beginPath(); g.moveTo(cx - 6, 12); g.lineTo(cx + 6, 12); g.lineTo(cx, 21); g.fill();
     }

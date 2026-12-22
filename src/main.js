@@ -1,6 +1,5 @@
 import { load, newProject, normalize, autosave, saveNow, History, dedupeNotes, cloneTrack, switchMode, partEnd, newBeatId, copyPattern, BAR_CHOICES, SONG_BAR_CHOICES, MAX_BARS, MAX_LANES, IS_MAIN, WINDOW_NO, projectStore, FX_DEFAULTS } from './state.js';
 import { Engine } from './audio/engine.js';
-import { ECHO_TIMES, MOD_RATES } from './audio/inserts.js';
 import { Transport, stepDur, drumAt, drumLayers } from './audio/transport.js';
 import { Voice, CHARACTERS } from './audio/voice.js';
 import { renderSong, encodeWav } from './audio/render.js';
@@ -20,6 +19,8 @@ import { STARTED, clockText, syncDiscord } from './discord.js';
 import { loadMulti } from './audio/multisample.js';
 import { groupNotes, growSelection, newGroupId, regroup, ungroup } from './music/groups.js';
 import { clipSource } from './audio/stretch.js';
+import { openSoundMenu, closeSoundMenu } from './ui/soundmenu.js';
+import { EFFECTS, effectTiles } from './ui/effects.js';
 import { addBackup, listBackups, getBackup } from './backups.js';
 
 const $ = (s) => document.querySelector(s);
@@ -764,16 +765,31 @@ app.openGroupMenu = (id, x, y) => openMenu(x, y, [
   ['Grubu çöz: notaları düzenle', ungroupSel],
   ['Grubu sil', deleteSel],
 ]);
+// Let an effect be heard right away when nothing is playing: a held note of this channel
+// (n: a note of the group whose effects are being set), or a kick and a snare.
+function hearFx(t, n) {
+  if (app.transport?.playing) return;
+  app.ensureAudio();
+  const now = app.engine.ctx.currentTime;
+  if (t.kind === 'synth') app.engine.playNote(t, n?.p ?? (PRESETS[t.preset]?.cat === 'Bas' ? 36 : 60) + mod12(app.p.key), now, 1.2, 0.75, n);
+  else if (t.kind === 'drums') { app.engine.drum(t, 'kick', now, 0.9); app.engine.drum(t, 'snare', now + 0.3, 0.9); }
+}
+// One turn of a knob or one pull of a slider is one undo step.
+let lastEdit = '', lastEditAt = 0;
+function editOnce(what) {
+  if (what !== lastEdit || performance.now() - lastEditAt > 800) app.beginEdit();
+  lastEdit = what; lastEditAt = performance.now();
+}
+const refocusFx = (prop) => B.sound.querySelector(`[data-fx="${prop}"]`)?.focus();
 // The effects of the selected group(s): on top of the channel's own, only for these notes.
 function groupCard({ ids }, color) {
   const notes = ids.flatMap((id) => groupNotes(app.p.tracks, id)), cur = notes[0]?.fx || {};
-  let last = '', at = 0; // one turn of a knob is one undo step
-  const set = (prop, def) => (v) => {
-    if (prop !== last || performance.now() - at > 800) app.beginEdit();
-    last = prop; at = performance.now();
+  const defs = { vol: 0.75, tone: 1, modRate: '1/8' };
+  const put = (prop, v) => {
+    const def = defs[prop] ?? 0;
     for (const id of ids) {
       const ns = groupNotes(app.p.tracks, id), fx = { ...ns[0]?.fx };
-      if (Math.abs(v - def) < 0.004) delete fx[prop]; else fx[prop] = v;
+      if (v === def || Math.abs(v - def) < 0.004) delete fx[prop]; else fx[prop] = v;
       const next = Object.keys(fx).length ? fx : undefined;
       for (const n of ns) { if (next) n.fx = next; else delete n.fx; }
     }
@@ -781,25 +797,59 @@ function groupCard({ ids }, color) {
     roll.dirty = true;
     autosave(app.p);
   };
-  const k = (label, prop, def, title) => knob({ label, value: cur[prop] ?? def, def, color, title, onInput: set(prop, def) }).el;
+  const set = (prop, v) => { editOnce('g-' + prop); put(prop, v); };
+  const hear = () => { const n = groupNotes(app.p.tracks, ids[0])[0], t = app.p.tracks.find((x) => x.notes?.includes(n)); if (t) hearFx(t, n); };
+  const k = (label, prop, title) => knob({ label, value: cur[prop] ?? defs[prop] ?? 0, def: defs[prop] ?? 0, color, title, onInput: (v) => set(prop, v) }).el;
   return h('section', { class: 'gcard', 'aria-label': 'Grup efektleri' },
     h('div', { class: 'gcard-h' }, h('b', {}, ids.length > 1 ? `${ids.length} grup` : 'Grup'), h('span', {}, `${notes.length} nota · sadece bu notalara`),
       h('button', { class: 'btn sm', title: 'Notaları tek tek düzenlemek için (Ctrl+U)', onclick: ungroupSel }, 'Grubu çöz')),
     h('div', { class: 'knobs' },
-      k('Ses', 'vol', 0.75, 'Grubun ses şiddeti'), k('Ton', 'tone', 1, 'Karanlık ↔ parlak'),
-      k('Uzay', 'space', 0, 'Reverb'), k('Yankı', 'echo', 0, 'Echo'),
-      k('Sürüş', 'drive', 0, 'Distorsiyon'), k('Lo-fi', 'lofi', 0, 'Eski konsol sesi'),
-      k('Koro', 'chorus', 0, 'Chorus'), k('Fazer', 'phaser', 0, 'Phaser'),
-      k('Titreme', 'trem', 0, 'Tempoyla dalgalanır'), k('Kesik', 'gate', 0, 'Tempoyla açılıp kapanır'),
-      k('Vahvah', 'wah', 0, 'Filtre tempoyla açılıp kapanır'), k('Alt kesme', 'cut', 0, 'Kalın sesleri keser'),
-      k('Atak', 'atk', 0.5, 'Notalar ne kadar yavaş açılsın'), k('Bırakma', 'rel', 0.5, 'Notalar bitince ne kadar sürsün')),
-    h('div', { class: 'frow' }, h('span', { title: 'Titreme, Kesik ve Vahvah bu hızda döner' }, 'Hareket hızı'),
-      segOf(Object.keys(MOD_RATES).map((x) => [x, x]), cur.modRate || '1/8', (v) => { set('modRate')(v); renderSound(); }, 'Hareket hızı')));
+      k('Ses', 'vol', 'Grubun ses şiddeti'), k('Ton', 'tone', 'Karanlık ↔ parlak'), k('Uzay', 'space', 'Büyük bir odadaymış gibi'), k('Yankı', 'echo', 'Ses arkadan tekrar eder')),
+    effectTiles({
+      h, segOf, list: EFFECTS.filter((e) => !e.channel), get: (prop) => cur[prop], hear, set,
+      flip: (prop, v) => { app.beginEdit(); put(prop, v); renderSound(); refocusFx(prop); hear(); },
+    }));
 }
 
-// "Ses & Efekt": every channel gets the same, progressively disclosed set of controls.
+// A channel's four main knobs, its effect tiles, and a few "how should it sound" choices.
+function channelFx(t, k) {
+  const put = (prop, v) => { t[prop] = v; app.applyMix(); };
+  const flip = (prop, v) => { app.beginEdit(); put(prop, v); renderSound(); refocusFx(prop); hearFx(t); };
+  const { orbit, mirror, ...DEF } = FX_DEFAULTS; // those two belong to the Sahne panel
+  const changed = Object.keys(DEF).some((x) => (t[x] ?? DEF[x]) !== DEF[x]);
+  const row = (label, prop, opts) => h('div', { class: 'frow' }, h('span', {}, label), segOf(opts, t[prop] ?? DEF[prop], (v) => flip(prop, typeof DEF[prop] === 'number' ? +v : v), label));
+  const less = [[-6, 'Az'], [0, 'Normal'], [6, 'Çok']];
+  return [
+    h('div', { class: 'knobs' },
+      k('Ses', 'vol', 0.75, { title: 'Ses şiddeti' }), k('Ton', 'tone', 0.8, { title: 'Karanlık ↔ parlak' }),
+      k('Uzay', 'space', 0.3, { title: 'Büyük bir odadaymış gibi' }), k('Yankı', 'echo', 0.2, { title: 'Ses arkadan tekrar eder' })),
+    h('div', { class: 'fx-h' }, h('h4', {}, 'Efektler'), h('span', {}, changed ? '' : 'dokun: aç / kapat'),
+      changed ? h('button', { class: 'btn sm', title: 'Ses ilk hâline döner; Ses, Ton, Uzay ve Yankı kalır', onclick: () => {
+        app.beginEdit();
+        Object.assign(t, DEF);
+        app.applyMix(); renderSound();
+        toast(`${t.name}: efektler kapatıldı · Ctrl+Z geri alır`);
+      } }, 'Hepsini kapat') : null),
+    effectTiles({
+      h, segOf, list: EFFECTS.filter((e) => !e.synth || t.kind === 'synth'), get: (prop) => t[prop], hear: () => hearFx(t),
+      set: (prop, v) => { editOnce(t.id + prop); put(prop, v); }, flip,
+    }),
+    h('details', { class: 'fx', open: app.ui.fxOpen, ontoggle: (e) => { app.ui.fxOpen = e.target.open; } },
+      h('summary', {}, 'Sesin şekli'),
+      t.kind === 'synth' ? [
+        row('Oktav', 'oct', [[-2, '-2'], [-1, '-1'], [0, '0'], [1, '+1'], [2, '+2']]),
+        row('Başlaması', 'atk', [[0.2, 'Ani'], [0.5, 'Normal'], [0.8, 'Yavaş']]),
+        row('Bitmesi', 'rel', [[0.2, 'Kısa'], [0.5, 'Normal'], [0.8, 'Uzun']])] : null,
+      row('Kalın sesler', 'eqLo', less), row('İnce sesler', 'eqHi', less),
+      row('Uzay nerede', 'spaceType', [['room', 'Oda'], ['hall', 'Salon'], ['cathedral', 'Katedral']]),
+      row('Yankı arası', 'echoTime', [['1/8', 'Kısa'], ['3/16', 'Orta'], ['1/4', 'Uzun']])),
+  ].flat();
+}
+
+// "Ses & Efekt": the channel's sound, then its effects (or those of the selected note group).
 function renderSound() {
   const t = app.track;
+  closeSoundMenu();
   layout.setTitle('sound', 'Ses & Efekt · ' + t.name);
   const set = (prop) => (v) => { t[prop] = v; app.applyMix(); };
   const k = (label, prop, def, extra = {}) => knob({ label, value: t[prop] ?? def, def, color: t.color, onInput: set(prop), ...extra }).el;
@@ -821,13 +871,16 @@ function renderSound() {
     const order = PRESET_CATS.flatMap((c) => Object.keys(PRESETS).filter((id) => PRESETS[id].cat === c));
     const step = (d) => pick(order[(Math.max(0, order.indexOf(t.preset)) + d + order.length) % order.length], d < 0 ? '.prev' : '.next');
     const arrow = (cls, d, label, path) => { const b = h('button', { class: 'ib ' + cls, title: label, 'aria-label': label, onclick: () => step(d) }); b.innerHTML = `<svg viewBox="0 0 12 12" aria-hidden="true"><path d="${path}"/></svg>`; return b; };
-    kids.push(h('div', { class: 'pick' }, h('select', { class: 'wide', 'aria-label': 'Ses seçimi', onchange: (e) => pick(e.target.value) },
-      isSmp && t.preset === 'smp:' ? h('option', { value: 'smp:', selected: true }, '— yüklenen bir ses seç —') : null,
-      h('optgroup', { label: 'Yüklediğin sesler' }, mine.length
-        ? mine.map((s) => h('option', { value: 'smp:' + s.id, selected: t.preset === 'smp:' + s.id }, s.name))
-        : h('option', { disabled: true, value: '' }, 'Sesler panelinden yükle')),
-      PRESET_CATS.map((c) => h('optgroup', { label: c },
-        Object.entries(PRESETS).filter(([, pr]) => pr.cat === c).map(([id, pr]) => h('option', { value: id, selected: id === t.preset }, pr.name))))),
+    const name = isSmp ? (t.preset === 'smp:' ? 'Bir ses seç' : sampleName(t.preset.slice(4))) : PRESETS[t.preset]?.name ?? '';
+    const cats = [
+      { name: 'Yüklediğin sesler', items: mine.map((s) => ({ id: 'smp:' + s.id, name: s.name })), empty: { text: 'Henüz yok: Sesler panelinden yükle', run: () => layout.open('sounds') } },
+      ...PRESET_CATS.map((c) => ({ name: c, items: Object.keys(PRESETS).filter((id) => PRESETS[id].cat === c).map((id) => ({ id, name: PRESETS[id].name })) })),
+    ];
+    kids.push(h('div', { class: 'pick' },
+      h('button', {
+        class: 'pickbtn', 'aria-haspopup': 'menu', 'aria-expanded': 'false', 'aria-label': `Ses: ${name}. Değiştir`,
+        onclick: (e) => { const b = e.currentTarget; if (b.getAttribute('aria-expanded') === 'true') closeSoundMenu(); else openSoundMenu(b, { cats, current: t.preset, onPick: (id) => pick(id, '.pickbtn') }); },
+      }, h('b', {}, name), h('span', {}, isSmp ? 'Yüklediğin' : PRESETS[t.preset]?.cat ?? '')),
       arrow('prev', -1, 'Önceki ses', 'M8 2L4 6l4 4'), arrow('next', 1, 'Sonraki ses', 'M4 2l4 4-4 4')));
     if (isSmp) {
       kids.push(h('div', { class: 'frow' }, h('span', { title: 'Sesin kendi perdesinde çaldığı tuş' }, 'Kök nota'),
@@ -844,58 +897,7 @@ function renderSound() {
     kids.push(h('select', { class: 'wide', 'aria-label': 'Ses karakteri', onchange: (e) => { t.char = e.target.value; autosave(app.p); app.voice?.refreshMonitor(); renderMic(); } },
       CHARACTERS.map((c) => h('option', { value: c.id, selected: c.id === t.char }, c.name))));
   }
-  kids.push(h('div', { class: 'knobs' },
-    k('Ses', 'vol', 0.75), k('Ton', 'tone', 0.8, { title: 'Karanlık ↔ parlak' }),
-    k('Uzay', 'space', 0.3, { title: 'Reverb miktarı' }), k('Yankı', 'echo', 0.2, { title: 'Echo miktarı' })));
-
-  const head = (txt) => h('h4', { class: 'fx-h' }, txt);
-  const dB = { min: -12, max: 12, step: 0.5, fmt: (v) => (v > 0 ? '+' : '') + v + ' dB' };
-  const fx = h('details', { class: 'fx', open: app.ui.fxOpen, ontoggle: (e) => { app.ui.fxOpen = e.target.open; } },
-    h('summary', {}, 'Efektler ve ince ayar'),
-    t.kind === 'synth' ? [head('Sesin kendisi'), h('div', { class: 'knobs' },
-      k('Oktav', 'oct', 0, { min: -3, max: 3, step: 1, fmt: (v) => (v > 0 ? '+' : '') + v, title: 'Bütün notalar kaç oktav yukarıdan ya da aşağıdan çalsın' }),
-      k('Akort', 'fine', 0, { min: -100, max: 100, step: 1, fmt: (v) => (v > 0 ? '+' : '') + v, title: 'İnce akort, cent olarak (100 = yarım ton)' }),
-      k('Kalınlık', 'uni', 0, { title: 'Sesin hafif akortsuz iki kopyası sağa ve sola eklenir: daha dolu, daha geniş' }),
-      k('Kayma', 'glide', 0, { title: 'Glide: nota, bir önceki notanın perdesinden kayarak gelir' }),
-      k('Atak', 'atk', 0.5, { title: 'Sesin ne kadar yavaş açılacağı (orta = sesin kendi ayarı)' }),
-      k('Bırakma', 'rel', 0.5, { title: 'Tuşu bırakınca sesin ne kadar süreceği' }))] : null,
-    head('Renk'),
-    h('div', { class: 'knobs' },
-      k('Rezonans', 'res', 0, { title: 'Filtre tınısı, Ton ile birlikte dene' }),
-      k('Sürüş', 'drive', 0, { title: 'Distorsiyon / sıcak bozulma' }),
-      k('Lo-fi', 'lofi', 0, { title: 'Bit azaltma, eski konsol sesi' }),
-      k('Sıkıştır', 'comp', 0, { title: 'Kompresör: kısık yerler yükselir, ses toklaşır' }),
-      k('Bas', 'eqLo', 0, { ...dB, title: 'Kalın sesleri aç / kıs' }),
-      k('Orta', 'eqMid', 0, { ...dB, title: 'Orta sesleri aç / kıs' }),
-      k('Tiz', 'eqHi', 0, { ...dB, title: 'İnce sesleri aç / kıs' }),
-      k('Alt kesme', 'cut', 0, { title: 'Altta kalan kalın sesleri keser: bas ve kick\'e yer açar' })),
-    head('Hareket'),
-    h('div', { class: 'knobs' },
-      k('Koro', 'chorus', 0, { title: 'Chorus: geniş, dalgalı ses' }),
-      k('Fazer', 'phaser', 0, { title: 'Phaser: içinden süpürülen, döner gibi ses' }),
-      k('Flanger', 'flanger', 0, { title: 'Metalik, jet uçağı gibi süpürme' }),
-      k('Vibrato', 'vib', 0, { title: 'Perde hızlıca titrer' }),
-      k('Titreme', 'trem', 0, { title: 'Tremolo: ses şiddeti tempoyla dalgalanır' }),
-      k('Kesik', 'gate', 0, { title: 'Gate: uzun sesi tempoyla açıp kapatır, ritim çıkarır' }),
-      k('Vahvah', 'wah', 0, { title: 'Filtre tempoyla açılıp kapanır (wah)' }),
-      k('Genişlik', 'width', 0.5, { min: 0, max: 1, fmt: (v) => Math.round(v * 200) + '%', title: '%0 = tam ortada (mono) · %100 = olduğu gibi · %200 = iki yana açık' })),
-    h('div', { class: 'frow' }, h('span', { title: 'Titreme, Kesik ve Vahvah bu hızda döner' }, 'Hareket hızı'),
-      segOf(Object.keys(MOD_RATES).map((x) => [x, x]), t.modRate, (v) => { t.modRate = v; app.applyMix(); renderSound(); }, 'Hareket hızı')),
-    head('Uzay ve yankı'),
-    h('div', { class: 'frow' }, h('span', {}, 'Uzay tipi'),
-      segOf([['room', 'Oda'], ['plate', 'Plaka'], ['hall', 'Salon'], ['cathedral', 'Katedral']], t.spaceType, (v) => { t.spaceType = v; app.applyMix(); renderSound(); }, 'Reverb tipi')),
-    h('div', { class: 'frow' }, h('span', {}, 'Yankı aralığı'),
-      segOf(Object.keys(ECHO_TIMES).map((x) => [x, x]), t.echoTime, (v) => { t.echoTime = v; app.applyMix(); renderSound(); }, 'Yankı aralığı')),
-    h('div', { class: 'knobs' },
-      k('Tekrar', 'echoFb', 0.35, { title: 'Yankının kaç kez tekrarlayacağı' })),
-    h('button', { class: 'btn sm', title: 'Bu bölümdeki her şey başlangıç ayarına döner; Ses, Ton, Uzay, Yankı ve Sahne\'deki yeri kalır', onclick: () => {
-      app.beginEdit();
-      const { orbit, mirror, ...rest } = FX_DEFAULTS; // those two belong to the Sahne panel
-      Object.assign(t, rest);
-      app.applyMix(); renderSound();
-      toast(`${t.name}: efektler sıfırlandı · Ctrl+Z geri alır`);
-    } }, 'Efektleri sıfırla'));
-  kids.push(fx);
+  if (!gn.ids.length) kids.push(...channelFx(t, k)); // a selected group shows only its own
 
   if (t.kind === 'synth') {
     const row = h('div', { class: 'row' },
@@ -2188,12 +2190,9 @@ async function openProject() {
       app.ensureAudio();
       try { take = { buf: await app.engine.ctx.decodeAudioData(fromB64(files.take.wav)), rate: files.take.rate || 1 }; } catch { missing++; }
     }
-    const prevMode = app.p.mode;
-    app.beginEdit();
     app.transport?.stop();
     app.p = normalize(raw);
-    // each mode keeps its own undo: the snapshot from before opening stays with the mode it came from
-    if (app.p.mode !== prevMode) [app.hist, app.histOther] = [app.histOther, app.hist];
+    freshHistory();
     if (app.voice) { app.voice.stopPlayback(); app.voice.take = take; }
     app.ui.selSet.clear();
     app.ui.beat = null; app.ui.beatSet = new Set();
@@ -2207,6 +2206,13 @@ async function openProject() {
     const nm = path ? baseName(path) + ' açıldı' : 'Proje açıldı';
     toast(missing ? `${nm}, ama ${missing} ses okunamadı` : `${nm}: kaldığın yerden devam et · Ctrl+S aynı dosyaya kaydeder`);
   } catch (err) { console.error(err); toast('Bu dosya açılamadı'); }
+}
+// Undo belongs to one project: another project starts with an empty history, so Ctrl+Z can
+// never bring the previous one back (a copy of that one waits in Son oturumları kurtar).
+function freshHistory() {
+  app.hist = new History();
+  app.histOther = new History();
+  renderUndo();
 }
 // "Yeni" empties only the mode you're in: Melodi's loop (notes, chords, drum grid) or the
 // song (notes, chords, beats). The other mode, channels, sounds and the vocal take stay.
@@ -2236,19 +2242,16 @@ function clearMode() {
 // Dosya › Yeni proje: wipe both modes, the vocal take and the mix.
 function confirmNew(x, y) {
   confirmPop(x, y, 'Her şey silinsin mi?',
-    'İki moddaki notalar, akorlar, davul, vokal kaydı ve ses ayarları sıfırlanır. Yüklediğin sesler kalır. Notaları Ctrl+Z ile geri alabilirsin (vokal kaydı hariç).',
+    'İki moddaki notalar, akorlar, davul, vokal kaydı ve ses ayarları sıfırlanır. Yüklediğin sesler kalır. Şimdiki projen Dosya › Son oturumları kurtar\'da durur (vokal kaydı hariç).',
     'Hepsini sil', newProj);
 }
 function newProj() {
   addBackup(app.p, 'Yeni projeden önce');
   app.transport?.stop();
-  const prevMode = app.p.mode;
-  app.beginEdit();
-  if (app.p.other) app.histOther.pushSnap(otherSnap()); // the other mode's notes can come back too
   const fresh = newProject(false);
   for (const k of Object.keys(app.p)) delete app.p[k];
   Object.assign(app.p, fresh);
-  if (app.p.mode !== prevMode) [app.hist, app.histOther] = [app.histOther, app.hist];
+  freshHistory();
   if (app.voice) { app.voice.stopPlayback(); app.voice.take = null; }
   app.ui.selSet.clear();
   app.ui.beat = null; app.ui.beatSet = new Set();
@@ -2280,13 +2283,10 @@ async function restoreBackup(id) {
   if (!raw) { toast('Bu kopya bulunamadı'); return; }
   app.transport?.stop();
   await addBackup(app.p, 'Geri yüklemeden önce');
-  const prevMode = app.p.mode;
-  app.beginEdit();
-  if (app.p.other) app.histOther.pushSnap(otherSnap());
   const fresh = normalize(raw);
   for (const k of Object.keys(app.p)) delete app.p[k];
   Object.assign(app.p, fresh);
-  if (app.p.mode !== prevMode) [app.hist, app.histOther] = [app.histOther, app.hist];
+  freshHistory();
   app.ui.selSet.clear();
   app.ui.beat = null; app.ui.beatSet = new Set();
   app.ui.beatSet?.clear();
