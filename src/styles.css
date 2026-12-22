@@ -241,6 +241,17 @@ select.wide { width: 100%; margin-bottom: 8px; }
 .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
 .row .btn { flex: 1; }
 .frow { display: flex; gap: 10px; align-items: center; justify-content: space-between; margin-top: 10px; color: var(--muted); font-size: 12px; }
+/* sound picker with ‹ › */
+.pick { display: flex; gap: 2px; margin-bottom: 8px; }
+.pick select.wide { flex: 1; min-width: 0; margin: 0 4px 0 0; }
+.fx-h { margin: 12px 0 4px; font: 600 11px var(--font); color: var(--dim); }
+details.fx > .btn { margin-top: 12px; }
+/* the selected note group's own effects */
+.gcard { margin-bottom: 10px; padding: 8px 6px 6px; border: 1px solid rgba(255, 79, 176, 0.4); border-radius: 10px; background: rgba(255, 79, 176, 0.06); }
+.gcard-h { display: flex; align-items: center; gap: 8px; padding: 0 4px 6px; font-size: 12px; }
+.gcard-h span { flex: 1; min-width: 0; color: var(--muted); font-size: 11px; }
+#groupbtn { position: absolute; right: 12px; bottom: 34px; z-index: 2; }
+#groupbtn[hidden] { display: none; }
 details.fx { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; }
 details.fx summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 4px 0; list-style: none; }
 details.fx summary::before { content: "▸ "; color: var(--dim); }

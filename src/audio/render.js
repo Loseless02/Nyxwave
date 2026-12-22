@@ -6,7 +6,7 @@ import { PRESETS } from './presets.js';
 
 // Render the whole song (one pass + tail) offline. Returns an AudioBuffer.
 export async function renderSong(project, take, sr = 44100) {
-  await Promise.all(project.tracks.map((t) => loadMulti(PRESETS[t.preset]?.multi))); // recorded choirs ready
+  await Promise.all(project.tracks.map((t) => loadMulti(PRESETS[t.preset]?.multi))); // recorded instruments ready
   const slow = project.master.slow;
   const sd = stepDur(project, slow);
   const total = project.bars * 16;
@@ -18,6 +18,7 @@ export async function renderSong(project, take, sr = 44100) {
   const idx = buildIndex(project);
   // Schedule just-in-time like the live transport so only a few voices exist at once.
   let t = 0.05, s = 0;
+  e.sync(t);
   const sw = project.swing * 0.33;
   const until = (limit) => {
     while (s < total && t < limit) {

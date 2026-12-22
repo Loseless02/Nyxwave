@@ -50,7 +50,7 @@ export function scheduleStep(e, project, idx, step, t, sd, onVoice, join = false
   const add = (v) => { if (onVoice) onVoice(v); };
   for (const { tr, n } of idx.get(step) || []) {
     // not `onVoice?.(e.playNote(...))`: optional call would skip playNote when onVoice is missing
-    add(e.playNote(tr, n.p, t, Math.min(n.l, total - n.s) * sd, n.v ?? 0.8));
+    add(e.playNote(tr, n.p, t, Math.min(n.l, total - n.s) * sd, n.v ?? 0.8, n));
   }
   const dr = project.tracks.find((x) => x.kind === 'drums');
   const layers = dr ? drumLayers(project, step) : [];
@@ -105,6 +105,7 @@ export class Transport {
     this.idx = null;
     this.endAt = null;
     this.join = true;
+    this.e.sync(this.next);
     this.hooks.onStart?.(fromStep, this.next);
     this.tick();
     this.worker.postMessage('start');

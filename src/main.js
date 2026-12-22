@@ -1,5 +1,6 @@
-import { load, newProject, normalize, autosave, saveNow, History, dedupeNotes, cloneTrack, switchMode, partEnd, newBeatId, copyPattern, BAR_CHOICES, SONG_BAR_CHOICES, MAX_BARS, MAX_LANES, IS_MAIN, WINDOW_NO, projectStore } from './state.js';
-import { Engine, ECHO_TIMES } from './audio/engine.js';
+import { load, newProject, normalize, autosave, saveNow, History, dedupeNotes, cloneTrack, switchMode, partEnd, newBeatId, copyPattern, BAR_CHOICES, SONG_BAR_CHOICES, MAX_BARS, MAX_LANES, IS_MAIN, WINDOW_NO, projectStore, FX_DEFAULTS } from './state.js';
+import { Engine } from './audio/engine.js';
+import { ECHO_TIMES, MOD_RATES } from './audio/inserts.js';
 import { Transport, stepDur, drumAt, drumLayers } from './audio/transport.js';
 import { Voice, CHARACTERS } from './audio/voice.js';
 import { renderSong, encodeWav } from './audio/render.js';
@@ -17,6 +18,7 @@ import { loadSettings, saveSettings } from './ui/keymap.js';
 import { library, loadLibrary, importFiles, removeSample, clearLibrary, sampleName, getBytes, addSample, getBuffer, ACCEPT } from './audio/samples.js';
 import { STARTED, clockText, syncDiscord } from './discord.js';
 import { loadMulti } from './audio/multisample.js';
+import { groupNotes, growSelection, newGroupId, regroup, ungroup } from './music/groups.js';
 import { clipSource } from './audio/stretch.js';
 import { addBackup, listBackups, getBackup } from './backups.js';
 
@@ -66,7 +68,8 @@ if (!IS_MAIN) { // tell the windows apart: "Nyxwave 2" in the title bar and on t
   brand.classList.add('second');
   brand.querySelector('span').textContent = `Nyxwave ${WINDOW_NO}`;
 }
-setTimeout(() => { loadMulti('aah'); loadMulti('ooh'); }, 1200); // the recorded choirs (under 1 MB), ready before the first note
+// Recorded instruments are read when a channel uses one, so it is ready before its first note.
+const loadSounds = () => Promise.all(app.p.tracks.map((t) => loadMulti(PRESETS[t.preset]?.multi)));
 if (IS_MAIN) setTimeout(() => addBackup(app.p, 'Açılışta'), 1500); // how the last session ended
 setInterval(() => addBackup(app.p, IS_MAIN ? 'Çalışırken' : `Çalışırken (pencere ${WINDOW_NO})`), 5 * 60 * 1000);
 
@@ -100,6 +103,7 @@ app.ensureAudio = () => {
 app.beginEdit = () => { app.hist.push(app.p); renderUndo(); };
 app.changed = () => {
   app.transport?.invalidate();
+  if (app.engine?.groups.size) app.engine.updateGroups(app.p.tracks);
   roll.dirty = true;
   autosave(app.p);
   renderTracks();
@@ -216,6 +220,8 @@ function segOf(options, value, onPick, label) {
 function applyAll() {
   app.engine?.setMaster(app.p.master, app.p.bpm);
   app.engine?.setSpatial(app.p.master.spatial || 'stereo', app.p.tracks);
+  app.engine?.updateGroups(app.p.tracks);
+  loadSounds();
   app.transport?.invalidate();
   roll.dirty = true;
   renderHeader(); renderTracks(); renderSound(); renderMaster(); renderTools(); renderPanels(); buildPiano();
@@ -355,7 +361,7 @@ function sendToSong(withNotes = true, ok = false) {
   if (withNotes) { song.notes = {}; song.beats = []; song.chords = []; song.loop = null; song.cursor = 0; }
   for (const [t, ns] of parts) {
     const into = (song.notes[t.id] ||= []);
-    for (const n of ns) into.push({ ...n, s: at + n.s, l: Math.min(n.l, len - n.s) });
+    for (const n of ns) into.push({ ...n, s: at + n.s, l: Math.min(n.l, len - n.s), u: undefined });
     song.notes[t.id] = dedupeNotes(into);
   }
   const bars = Math.ceil((at + len) / 16), wasEmpty = at === 0;
@@ -721,6 +727,76 @@ function removeTrack(t) {
   toast(`${t.name} silindi · Ctrl+Z geri alır`);
 }
 
+// ---- note groups (music/groups.js): Ctrl+G / Ctrl+U, right click on a group ----
+// The groups that are selected, when nothing but groups is.
+let shownGroup = '';
+function selectedGroups() {
+  const ids = new Set();
+  for (const n of app.ui.selSet) { if (!n.g) return { ids: [], key: '' }; ids.add(n.g); }
+  return { ids: [...ids], key: [...ids].join() };
+}
+function groupSel() {
+  const notes = [...app.ui.selSet];
+  if (notes.length < 2) { toast('Önce en az iki nota seç (Ctrl+sürükle ya da Ctrl+tık), sonra grupla'); return; }
+  const gs = selectedGroups();
+  if (gs.ids.length === 1) { toast('Bu notalar zaten bir grup'); return; }
+  app.beginEdit();
+  const id = newGroupId(), fx = notes.find((n) => n.fx)?.fx; // joining groups keeps the first one's effects
+  for (const n of notes) { n.g = id; delete n.u; if (fx) n.fx = fx; }
+  app.changed();
+  renderSound();
+  toast(`${notes.length} nota gruplandı · sürükle: taşı · sağ kenar: kısalt/uzat · efektleri Ses & Efekt'te · Ctrl+U çözer`);
+}
+function ungroupSel() {
+  const notes = [...app.ui.selSet].filter((n) => n.g);
+  if (!notes.length) { toast('Seçili grup yok'); return; }
+  app.beginEdit();
+  const fx = notes.some((n) => n.fx);
+  ungroup(notes);
+  app.changed();
+  renderSound();
+  toast(`Grup çözüldü: notalar tek tek düzenlenebilir${fx ? ', grubun efektleri kalktı' : ''} · Ctrl+Z geri alır`);
+}
+$('#groupbtn').onclick = () => (selectedGroups().ids.length === 1 ? ungroupSel() : groupSel());
+app.openGroupMenu = (id, x, y) => openMenu(x, y, [
+  ['Efektlerini ayarla', () => { layout.open('sound'); renderSound(); B.sound.querySelector('.gcard')?.scrollIntoView({ block: 'nearest' }); }],
+  ['Çoğalt (hemen arkasına)', repeatSel],
+  ['Grubu çöz: notaları düzenle', ungroupSel],
+  ['Grubu sil', deleteSel],
+]);
+// The effects of the selected group(s): on top of the channel's own, only for these notes.
+function groupCard({ ids }, color) {
+  const notes = ids.flatMap((id) => groupNotes(app.p.tracks, id)), cur = notes[0]?.fx || {};
+  let last = '', at = 0; // one turn of a knob is one undo step
+  const set = (prop, def) => (v) => {
+    if (prop !== last || performance.now() - at > 800) app.beginEdit();
+    last = prop; at = performance.now();
+    for (const id of ids) {
+      const ns = groupNotes(app.p.tracks, id), fx = { ...ns[0]?.fx };
+      if (Math.abs(v - def) < 0.004) delete fx[prop]; else fx[prop] = v;
+      const next = Object.keys(fx).length ? fx : undefined;
+      for (const n of ns) { if (next) n.fx = next; else delete n.fx; }
+    }
+    app.engine?.updateGroups(app.p.tracks);
+    roll.dirty = true;
+    autosave(app.p);
+  };
+  const k = (label, prop, def, title) => knob({ label, value: cur[prop] ?? def, def, color, title, onInput: set(prop, def) }).el;
+  return h('section', { class: 'gcard', 'aria-label': 'Grup efektleri' },
+    h('div', { class: 'gcard-h' }, h('b', {}, ids.length > 1 ? `${ids.length} grup` : 'Grup'), h('span', {}, `${notes.length} nota · sadece bu notalara`),
+      h('button', { class: 'btn sm', title: 'Notaları tek tek düzenlemek için (Ctrl+U)', onclick: ungroupSel }, 'Grubu çöz')),
+    h('div', { class: 'knobs' },
+      k('Ses', 'vol', 0.75, 'Grubun ses şiddeti'), k('Ton', 'tone', 1, 'Karanlık ↔ parlak'),
+      k('Uzay', 'space', 0, 'Reverb'), k('Yankı', 'echo', 0, 'Echo'),
+      k('Sürüş', 'drive', 0, 'Distorsiyon'), k('Lo-fi', 'lofi', 0, 'Eski konsol sesi'),
+      k('Koro', 'chorus', 0, 'Chorus'), k('Fazer', 'phaser', 0, 'Phaser'),
+      k('Titreme', 'trem', 0, 'Tempoyla dalgalanır'), k('Kesik', 'gate', 0, 'Tempoyla açılıp kapanır'),
+      k('Vahvah', 'wah', 0, 'Filtre tempoyla açılıp kapanır'), k('Alt kesme', 'cut', 0, 'Kalın sesleri keser'),
+      k('Atak', 'atk', 0.5, 'Notalar ne kadar yavaş açılsın'), k('Bırakma', 'rel', 0.5, 'Notalar bitince ne kadar sürsün')),
+    h('div', { class: 'frow' }, h('span', { title: 'Titreme, Kesik ve Vahvah bu hızda döner' }, 'Hareket hızı'),
+      segOf(Object.keys(MOD_RATES).map((x) => [x, x]), cur.modRate || '1/8', (v) => { set('modRate')(v); renderSound(); }, 'Hareket hızı')));
+}
+
 // "Ses & Efekt": every channel gets the same, progressively disclosed set of controls.
 function renderSound() {
   const t = app.track;
@@ -728,16 +804,31 @@ function renderSound() {
   const set = (prop) => (v) => { t[prop] = v; app.applyMix(); };
   const k = (label, prop, def, extra = {}) => knob({ label, value: t[prop] ?? def, def, color: t.color, onInput: set(prop), ...extra }).el;
   const kids = [];
+  const gn = selectedGroups();
+  shownGroup = gn.key;
+  if (gn.ids.length) kids.push(groupCard(gn, t.color));
   if (t.kind === 'synth') {
     const isSmp = t.preset?.startsWith('smp:');
     const mine = [...library.values()];
-    kids.push(h('select', { class: 'wide', 'aria-label': 'Ses seçimi', onchange: (e) => { t.preset = e.target.value; autosave(app.p); renderTracks(); renderSound(); app.preview(t.preset.startsWith('smp:') ? t.root ?? 60 : 60 + mod12(app.p.key)); } },
+    const pick = async (id, focus) => {
+      t.preset = id;
+      autosave(app.p); renderTracks(); renderSound();
+      if (focus) B.sound.querySelector(focus)?.focus();
+      await loadMulti(PRESETS[id]?.multi);
+      if (app.track === t && t.preset === id) app.preview(id.startsWith('smp:') ? t.root ?? 60 : (PRESETS[id]?.cat === 'Bas' ? 36 : 60) + mod12(app.p.key));
+    };
+    // ‹ › go through the sounds in list order, each one heard as you land on it
+    const order = PRESET_CATS.flatMap((c) => Object.keys(PRESETS).filter((id) => PRESETS[id].cat === c));
+    const step = (d) => pick(order[(Math.max(0, order.indexOf(t.preset)) + d + order.length) % order.length], d < 0 ? '.prev' : '.next');
+    const arrow = (cls, d, label, path) => { const b = h('button', { class: 'ib ' + cls, title: label, 'aria-label': label, onclick: () => step(d) }); b.innerHTML = `<svg viewBox="0 0 12 12" aria-hidden="true"><path d="${path}"/></svg>`; return b; };
+    kids.push(h('div', { class: 'pick' }, h('select', { class: 'wide', 'aria-label': 'Ses seçimi', onchange: (e) => pick(e.target.value) },
       isSmp && t.preset === 'smp:' ? h('option', { value: 'smp:', selected: true }, '— yüklenen bir ses seç —') : null,
       h('optgroup', { label: 'Yüklediğin sesler' }, mine.length
         ? mine.map((s) => h('option', { value: 'smp:' + s.id, selected: t.preset === 'smp:' + s.id }, s.name))
         : h('option', { disabled: true, value: '' }, 'Sesler panelinden yükle')),
       PRESET_CATS.map((c) => h('optgroup', { label: c },
-        Object.entries(PRESETS).filter(([, pr]) => pr.cat === c).map(([id, pr]) => h('option', { value: id, selected: id === t.preset }, pr.name))))));
+        Object.entries(PRESETS).filter(([, pr]) => pr.cat === c).map(([id, pr]) => h('option', { value: id, selected: id === t.preset }, pr.name))))),
+      arrow('prev', -1, 'Önceki ses', 'M8 2L4 6l4 4'), arrow('next', 1, 'Sonraki ses', 'M4 2l4 4-4 4')));
     if (isSmp) {
       kids.push(h('div', { class: 'frow' }, h('span', { title: 'Sesin kendi perdesinde çaldığı tuş' }, 'Kök nota'),
         h('select', { 'aria-label': 'Kök nota', onchange: (e) => { t.root = +e.target.value; autosave(app.p); } },
@@ -757,21 +848,53 @@ function renderSound() {
     k('Ses', 'vol', 0.75), k('Ton', 'tone', 0.8, { title: 'Karanlık ↔ parlak' }),
     k('Uzay', 'space', 0.3, { title: 'Reverb miktarı' }), k('Yankı', 'echo', 0.2, { title: 'Echo miktarı' })));
 
+  const head = (txt) => h('h4', { class: 'fx-h' }, txt);
+  const dB = { min: -12, max: 12, step: 0.5, fmt: (v) => (v > 0 ? '+' : '') + v + ' dB' };
   const fx = h('details', { class: 'fx', open: app.ui.fxOpen, ontoggle: (e) => { app.ui.fxOpen = e.target.open; } },
     h('summary', {}, 'Efektler ve ince ayar'),
+    t.kind === 'synth' ? [head('Sesin kendisi'), h('div', { class: 'knobs' },
+      k('Oktav', 'oct', 0, { min: -3, max: 3, step: 1, fmt: (v) => (v > 0 ? '+' : '') + v, title: 'Bütün notalar kaç oktav yukarıdan ya da aşağıdan çalsın' }),
+      k('Akort', 'fine', 0, { min: -100, max: 100, step: 1, fmt: (v) => (v > 0 ? '+' : '') + v, title: 'İnce akort, cent olarak (100 = yarım ton)' }),
+      k('Kalınlık', 'uni', 0, { title: 'Sesin hafif akortsuz iki kopyası sağa ve sola eklenir: daha dolu, daha geniş' }),
+      k('Kayma', 'glide', 0, { title: 'Glide: nota, bir önceki notanın perdesinden kayarak gelir' }),
+      k('Atak', 'atk', 0.5, { title: 'Sesin ne kadar yavaş açılacağı (orta = sesin kendi ayarı)' }),
+      k('Bırakma', 'rel', 0.5, { title: 'Tuşu bırakınca sesin ne kadar süreceği' }))] : null,
+    head('Renk'),
     h('div', { class: 'knobs' },
       k('Rezonans', 'res', 0, { title: 'Filtre tınısı, Ton ile birlikte dene' }),
       k('Sürüş', 'drive', 0, { title: 'Distorsiyon / sıcak bozulma' }),
       k('Lo-fi', 'lofi', 0, { title: 'Bit azaltma, eski konsol sesi' }),
-      k('Koro', 'chorus', 0, { title: 'Chorus: geniş, dalgalı ses' })),
+      k('Sıkıştır', 'comp', 0, { title: 'Kompresör: kısık yerler yükselir, ses toklaşır' }),
+      k('Bas', 'eqLo', 0, { ...dB, title: 'Kalın sesleri aç / kıs' }),
+      k('Orta', 'eqMid', 0, { ...dB, title: 'Orta sesleri aç / kıs' }),
+      k('Tiz', 'eqHi', 0, { ...dB, title: 'İnce sesleri aç / kıs' }),
+      k('Alt kesme', 'cut', 0, { title: 'Altta kalan kalın sesleri keser: bas ve kick\'e yer açar' })),
+    head('Hareket'),
+    h('div', { class: 'knobs' },
+      k('Koro', 'chorus', 0, { title: 'Chorus: geniş, dalgalı ses' }),
+      k('Fazer', 'phaser', 0, { title: 'Phaser: içinden süpürülen, döner gibi ses' }),
+      k('Flanger', 'flanger', 0, { title: 'Metalik, jet uçağı gibi süpürme' }),
+      k('Vibrato', 'vib', 0, { title: 'Perde hızlıca titrer' }),
+      k('Titreme', 'trem', 0, { title: 'Tremolo: ses şiddeti tempoyla dalgalanır' }),
+      k('Kesik', 'gate', 0, { title: 'Gate: uzun sesi tempoyla açıp kapatır, ritim çıkarır' }),
+      k('Vahvah', 'wah', 0, { title: 'Filtre tempoyla açılıp kapanır (wah)' }),
+      k('Genişlik', 'width', 0.5, { min: 0, max: 1, fmt: (v) => Math.round(v * 200) + '%', title: '%0 = tam ortada (mono) · %100 = olduğu gibi · %200 = iki yana açık' })),
+    h('div', { class: 'frow' }, h('span', { title: 'Titreme, Kesik ve Vahvah bu hızda döner' }, 'Hareket hızı'),
+      segOf(Object.keys(MOD_RATES).map((x) => [x, x]), t.modRate, (v) => { t.modRate = v; app.applyMix(); renderSound(); }, 'Hareket hızı')),
+    head('Uzay ve yankı'),
     h('div', { class: 'frow' }, h('span', {}, 'Uzay tipi'),
-      segOf([['room', 'Oda'], ['hall', 'Salon']], t.spaceType, (v) => { t.spaceType = v; app.applyMix(); renderSound(); }, 'Reverb tipi')),
+      segOf([['room', 'Oda'], ['plate', 'Plaka'], ['hall', 'Salon'], ['cathedral', 'Katedral']], t.spaceType, (v) => { t.spaceType = v; app.applyMix(); renderSound(); }, 'Reverb tipi')),
     h('div', { class: 'frow' }, h('span', {}, 'Yankı aralığı'),
       segOf(Object.keys(ECHO_TIMES).map((x) => [x, x]), t.echoTime, (v) => { t.echoTime = v; app.applyMix(); renderSound(); }, 'Yankı aralığı')),
     h('div', { class: 'knobs' },
-      k('Tekrar', 'echoFb', 0.35, { title: 'Yankının kaç kez tekrarlayacağı' }),
-      t.kind === 'synth' ? k('Atak', 'atk', 0.5, { title: 'Sesin ne kadar yavaş açılacağı (orta = sesin kendi ayarı)' }) : null,
-      t.kind === 'synth' ? k('Bırakma', 'rel', 0.5, { title: 'Tuşu bırakınca sesin ne kadar süreceği' }) : null));
+      k('Tekrar', 'echoFb', 0.35, { title: 'Yankının kaç kez tekrarlayacağı' })),
+    h('button', { class: 'btn sm', title: 'Bu bölümdeki her şey başlangıç ayarına döner; Ses, Ton, Uzay, Yankı ve Sahne\'deki yeri kalır', onclick: () => {
+      app.beginEdit();
+      const { orbit, mirror, ...rest } = FX_DEFAULTS; // those two belong to the Sahne panel
+      Object.assign(t, rest);
+      app.applyMix(); renderSound();
+      toast(`${t.name}: efektler sıfırlandı · Ctrl+Z geri alır`);
+    } }, 'Efektleri sıfırla'));
   kids.push(fx);
 
   if (t.kind === 'synth') {
@@ -1072,15 +1195,19 @@ function repeatLoop(tracks) {
   const parts = tracks.map((t) => [t, t.notes.filter((n) => n.s >= a && n.s < b)]).filter(([, ns]) => ns.length);
   if (!parts.length) { toast(`Döngü aralığında (${loopLabel(L)}) nota yok`); return; }
   app.beginEdit();
-  for (const [t, ns] of parts) {
-    const out = t.notes.filter((n) => n.s < b || n.s >= total); // notes kept past the end stay
-    for (let off = len; a + off < total; off += len) {
+  for (const [t] of parts) t.notes = t.notes.filter((n) => n.s < b || n.s >= total); // notes kept past the end stay
+  for (let off = len; a + off < total; off += len) {
+    const copies = []; // of every channel, so a group across channels stays one group
+    for (const [t, ns] of parts) {
       for (const n of ns) {
         const s = n.s + off;
-        if (s < total) out.push({ ...n, s, l: Math.min(n.l, b - n.s, total - s) });
+        if (s >= total) continue;
+        const c = { ...n, s, l: Math.min(n.l, b - n.s, total - s), u: undefined };
+        copies.push(c);
+        t.notes.push(c);
       }
     }
-    t.notes = out;
+    regroup(copies);
   }
   app.ui.selSet.clear();
   app.changed();
@@ -2213,16 +2340,23 @@ function undoRedo(fwd) {
   if (!app.p.beats.some((b) => b.id === app.ui.beat)) app.ui.beat = null;
   app.ui.beatSet = new Set([...app.ui.beatSet].filter((id) => app.p.beats.some((b) => b.id === id)));
   app.engine?.applyTracks(app.p.tracks);
+  app.engine?.updateGroups(app.p.tracks);
+  loadSounds();
   app.transport?.invalidate();
   autosave(app.p);
   roll.dirty = true;
   renderTracks(); renderSound(); renderPanels(); renderBars(); renderUndo();
+}
+function deleteSel() {
+  const groups = selByTrack(), sel = app.ui.selSet;
+  if (groups.length) { app.beginEdit(); for (const [t] of groups) t.notes = t.notes.filter((n) => !sel.has(n)); sel.clear(); app.changed(); }
 }
 function selectAll() {
   const tr = app.track;
   if (tr.kind !== 'synth') return;
   app.ui.selSet.clear();
   tr.notes.forEach((n) => app.ui.selSet.add(n));
+  growSelection(app.p.tracks, app.ui.selSet);
   roll.dirty = true;
 }
 // Selected notes grouped by channel (the lines view can select across channels).
@@ -2235,6 +2369,7 @@ function placeNotes(groups) {
   const sel = app.ui.selSet;
   app.beginEdit();
   sel.clear();
+  regroup(groups.flatMap(([, ns]) => ns));
   for (const [t, ns] of groups) {
     t.notes.push(...ns);
     ns.forEach((n) => sel.add(n));
@@ -2246,7 +2381,7 @@ function placeNotes(groups) {
 function partOf(groups) {
   const all = groups.flatMap(([, ns]) => ns);
   const a = Math.min(...all.map((n) => n.s));
-  return groups.flatMap(([t, ns]) => ns.map((n) => ({ t: t.id, s: n.s - a, l: n.l, p: n.p, v: n.v ?? 0.8 })));
+  return groups.flatMap(([t, ns]) => ns.map((n) => ({ t: t.id, s: n.s - a, l: n.l, p: n.p, v: n.v ?? 0.8, g: n.g, fx: n.fx, u: n.u })));
 }
 // Lay a part down where the mouse is: same rhythm and lengths, its first note on the mouse's
 // step and row (moved by scale steps with "Gamda kal", so an octave down is exact and a
@@ -2269,7 +2404,7 @@ function placePart(part, fallback) {
     const s = at + c.s, t = one ? app.track : app.p.tracks.find((x) => x.id === c.t);
     if (s >= total || !t) continue;
     if (!groups.has(t)) groups.set(t, []);
-    groups.get(t).push({ s, l: Math.min(c.l, total - s), p: Math.max(12, Math.min(115, to(c.p))), v: c.v });
+    groups.get(t).push({ s, l: Math.min(c.l, total - s), p: Math.max(12, Math.min(115, to(c.p))), v: c.v, ...(c.g && { g: c.g, fx: c.fx, u: c.u }) });
   }
   if (!groups.size) { toast('Şarkının sonuna sığmıyor'); return; }
   placeNotes([...groups]);
@@ -2365,17 +2500,16 @@ function onKeyDown(e) {
     const pasteB = song && beatClip && (lastCopy === 'beats' || !clip || roll.laneSpot());
     const map = { KeyZ: () => undoRedo(e.shiftKey), KeyY: () => undoRedo(true), KeyS: () => saveProject(e.shiftKey), KeyO: openProject, KeyE: exportWav, KeyA: selectAll,
       KeyD: clips ? () => duplicateBeats() : duplicateSel, KeyC: clips ? () => copyBeats() : copySel, KeyV: pasteB ? () => pasteBeats() : pasteClip,
-      KeyR: () => (app.ui.selSet.size ? repeatSel() : toggleRecord()), KeyB: repeatSel }; // Ctrl+R: repeat a selection, else record
+      KeyR: () => (app.ui.selSet.size ? repeatSel() : toggleRecord()), KeyB: repeatSel, KeyG: () => (e.shiftKey ? ungroupSel() : groupSel()), KeyU: ungroupSel }; // Ctrl+R: repeat a selection, else record
     if (map[e.code]) { e.preventDefault(); if (!e.repeat) map[e.code](); }
-    else if (['KeyP', 'KeyF', 'KeyG', 'KeyU'].includes(e.code)) e.preventDefault();
+    else if (['KeyP', 'KeyF'].includes(e.code)) e.preventDefault();
     return;
   }
   if (e.code === 'F5' || e.code === 'F3' || e.code === 'F7') { e.preventDefault(); return; }
   if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) togglePlay(); return; }
   if (e.key === 'Escape') { closePop(); app.ui.selSet.clear(); if (app.ui.beatSet.size) selectBeat(null); roll.dirty = true; return; }
   if ((e.code === 'Delete' || e.code === 'Backspace') && app.ui.selSet.size) {
-    const groups = selByTrack(), sel = app.ui.selSet;
-    if (groups.length) { app.beginEdit(); for (const [t] of groups) t.notes = t.notes.filter((n) => !sel.has(n)); sel.clear(); app.changed(); }
+    deleteSel();
     return;
   }
   if (e.code === 'Delete' && app.p.mode === 'song' && app.ui.beatSet.size) { // the selected clip(s)
@@ -2454,6 +2588,12 @@ function frame() {
   idleSleep();
   const pos = app.transport?.position() ?? null;
   roll.setPos(pos);
+  if (roll.dirty) {
+    const gs = selectedGroups(), one = gs.ids.length === 1, b = $('#groupbtn');
+    if (gs.key !== shownGroup) renderSound(); // the selected group's effects sit on top of the panel
+    b.textContent = one ? 'Grubu çöz' : 'Grupla';
+    b.hidden = app.ui.selSet.size < 2 || !!roll.drag;
+  }
   roll.draw();
   updatePiano(pos);
   updateBig(pos);

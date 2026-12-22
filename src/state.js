@@ -1,5 +1,6 @@
 import { DRUM_ROWS, defaultRows } from './audio/drums.js';
 import { applyProgression, autoFill, PROGRESSIONS } from './music/generate.js';
+import { regroup } from './music/groups.js';
 
 const KEY = 'nyxwave.project.v1';
 // Which Nyxwave window this is: "main", or a second one from Dosya › Yeni pencere ("view-N";
@@ -21,7 +22,14 @@ export const SONG_BAR_CHOICES = [96, 128, 192, 256, 384, 512, 768, 999];
 const FX = {
   res: 0, drive: 0, lofi: 0, chorus: 0, spaceType: 'hall', echoTime: '3/16', echoFb: 0.35,
   atk: 0.5, rel: 0.5, orbit: 0, mirror: false,
+  // the sound itself: octave, fine tuning (cents), thickness (extra voices), glide between notes
+  oct: 0, fine: 0, uni: 0, glide: 0,
+  // insert effects (audio/inserts.js); eq in dB, width 0.5 = as recorded
+  cut: 0, eqLo: 0, eqMid: 0, eqHi: 0, comp: 0, width: 0.5,
+  phaser: 0, flanger: 0, vib: 0, trem: 0, gate: 0, wah: 0, modRate: '1/8',
 };
+
+export const FX_DEFAULTS = FX;
 
 const synth = (id, name, preset, color, mix) => ({
   id, name, kind: 'synth', preset, color, mute: false, solo: false, notes: [], ...FX, ...mix,
@@ -203,6 +211,7 @@ export function cloneTrack(p, src, withNotes) {
   const color = COPY_COLORS.find((c) => !used.has(c)) || shiftHue(head.color, 47 * k);
   Object.assign(t, { id: `${fam}-${k}`, base: fam, name: `${head.name} ${k}`, color, mute: false, solo: false });
   if (!withNotes) t.notes = [];
+  regroup(t.notes); // the copy's note groups are its own
   const family = p.tracks.filter((x) => x.id === fam || x.base === fam);
   p.tracks.splice(p.tracks.indexOf(family[family.length - 1]) + 1, 0, t);
   return t;
@@ -228,6 +237,7 @@ function shiftHue(hex, deg) {
 export function dedupeNotes(notes, prefer) {
   const at = new Map();
   const better = (n, o) => {
+    if (!!n.g !== !!o.g) return !!n.g; // a group's notes stay as they are
     const pn = !!prefer?.has(n), po = !!prefer?.has(o);
     return pn !== po ? pn : n.l > o.l;
   };
