@@ -63,11 +63,13 @@ const track = (p, id) => p.tracks.find((t) => t.id === id) || { notes: [] }; // 
 
 // Fill pad, bass, arp (and drums) from the chord strip. onlyBar: refill just that bar.
 export function autoFill(project, style, onlyBar = null) {
-  const pad = track(project, 'pad'), bass = track(project, 'bass'), arp = track(project, 'arp');
+  let [pad, bass, arp] = ['pad', 'bass', 'arp'].map((id) => track(project, id));
   const drums = project.tracks.find((t) => t.kind === 'drums');
   if (onlyBar == null) { pad.notes = []; bass.notes = []; arp.notes = []; }
   else {
     const a = onlyBar * 16, z = a + 16;
+    // a channel with a note group in this bar is left as it is
+    [pad, bass, arp] = [pad, bass, arp].map((t) => (t.notes.some((n) => n.g && n.s >= a && n.s < z) ? { notes: [] } : t));
     for (const t of [pad, bass, arp]) t.notes = t.notes.filter((n) => n.s < a || n.s >= z);
   }
   let prev = null;

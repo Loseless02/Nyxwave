@@ -1,6 +1,7 @@
 import { midiName, inScale, snapToScale, scaleDeg, shiftInScale, mod12, chordLabel, resolveChord, chordRoman } from '../music/theory.js';
 import { DRUM_ROWS } from '../audio/drums.js';
 import { dedupeNotes, MAX_BARS, MAX_LANES } from '../state.js';
+import { groupNotes, growSelection, regroup, stretchPlan } from '../music/groups.js';
 import { drumLayers } from '../audio/transport.js';
 import { getBuffer } from '../audio/samples.js';
 import { Ambient } from './ambient.js';
@@ -270,9 +271,87 @@ export class Roll {
     for (let i = tr.notes.length - 1; i >= 0; i--) {
       const n = tr.notes[i];
       const nx = this.X(n.s), ny = this.Y(n.p), nw = n.l * this.pps;
-      if (x >= nx && x <= nx + nw && y >= ny && y <= ny + this.row) return { n, edge: x > nx + nw - Math.max(5, Math.min(10, nw * 0.3)) };
+      if (x >= nx && x <= nx + nw && y >= ny && y <= ny + this.row) return { n, edge: !n.g && x > nx + nw - Math.max(5, Math.min(10, nw * 0.3)) };
     }
     return null;
+  }
+
+  // ---- note groups: one frame each, moved as a whole and stretched by the right edge ----
+  frames() {
+    const out = new Map(), active = this.app.track;
+    for (const t of this.app.p.tracks) {
+      if (t.kind !== 'synth') continue;
+      for (const n of t.notes) {
+        if (!n.g) continue;
+        const q = this.flowing ? this.D(n) : n;
+        let f = out.get(n.g);
+        if (!f) out.set(n.g, f = { id: n.g, s0: Infinity, s1: 0, p0: 127, p1: 0, t, here: false, fx: n.fx, sel: this.sel.has(n) });
+        f.s0 = Math.min(f.s0, q.s); f.s1 = Math.max(f.s1, q.s + q.l); f.p0 = Math.min(f.p0, q.p); f.p1 = Math.max(f.p1, q.p);
+        if (t === active) { f.here = true; f.t = t; }
+      }
+    }
+    const pad = this.flowing ? 11 : 3;
+    // the piano view only works on the channel you're on
+    return [...out.values()].filter((f) => f.here || this.flowing).map((f) => ({
+      ...f, x0: this.X(f.s0) - 2, x1: this.X(f.s1) + 2,
+      y0: (this.flowing ? this.yOf(f.p1) : this.Y(f.p1)) - pad, y1: (this.flowing ? this.yOf(f.p0) : this.Y(f.p0) + this.row) + pad,
+    }));
+  }
+  frameAt(x, y) { return this.frames().find((f) => x >= f.x0 && x <= f.x1 && y >= f.y0 && y <= f.y1); }
+  // the right edge, unless a loose note (hit) is there: then only a selected group's edge wins
+  frameEdge(x, y, hit) { return this.frames().find((f) => Math.abs(x - f.x1) <= 6 && y >= f.y0 && y <= f.y1 && (f.sel || !hit || hit.n.g)); }
+  selectGroup(id) {
+    this.sel.clear();
+    groupNotes(this.app.p.tracks, id).forEach((n) => this.sel.add(n));
+    this.dirty = true;
+  }
+  toggleSel(n) {
+    const all = n.g ? groupNotes(this.app.p.tracks, n.g) : [n], had = this.sel.has(n);
+    for (const m of all) if (had) this.sel.delete(m); else this.sel.add(m);
+    this.dirty = true;
+  }
+  startStretch(id, x) {
+    this.selectGroup(id);
+    const notes = [...this.sel], s0 = Math.min(...notes.map((n) => n.s)), s1 = Math.max(...notes.map((n) => n.s + n.l));
+    this.drag = { type: 'stretch', notes, sx: x, s0, len: s1 - s0, began: false, orig: notes.map((n) => ({ n, s: n.s, p: n.p, l: n.l })) };
+    this.cv.style.cursor = 'ew-resize';
+  }
+  stretchMove(x, e) {
+    const d = this.drag, app = this.app, raw = (x - d.sx) / this.pps, mg = this.magnet(d, raw, e);
+    const now = Math.max(...d.notes.map((n) => n.s + n.l)) - d.s0;
+    const max = app.p.bars * 16 - d.s0;
+    let len = Math.max(1, Math.min(max, d.len + (mg ? mg.k : Math.round(raw)))), plan = stretchPlan(d.notes, len);
+    while (!plan && len < max) plan = stretchPlan(d.notes, ++len); // too short to keep the notes apart
+    if (!plan) return;
+    d.snap = mg && d.len + mg.k === len ? mg.at : null;
+    d.ratio = len / plan.size;
+    if (len === now) return;
+    if (!d.began) { app.beginEdit(); d.began = true; }
+    for (const o of plan.notes) { o.n.s = o.s; o.n.l = o.l; o.n.u = o.u; }
+    app.changed();
+  }
+  drawGroups() {
+    const g = this.g;
+    for (const f of this.frames()) {
+      if (f.x1 < GUT || f.x0 > this.w || f.y1 < HDR || f.y0 > this.h) continue;
+      const x = Math.max(GUT - 6, f.x0), w = f.x1 - x, h = f.y1 - f.y0;
+      const size = this.drag?.type === 'stretch' && f.sel && this.drag.ratio ? ` · ×${+this.drag.ratio.toFixed(2)}` : '';
+      g.fillStyle = rgba(f.t.color, f.sel ? 0.1 : 0.05);
+      roundRect(g, x, f.y0, w, h, 6); g.fill();
+      g.strokeStyle = rgba(f.t.color, f.sel ? 0.95 : 0.5); g.lineWidth = f.sel ? 1.5 : 1;
+      roundRect(g, x, f.y0, w, h, 6); g.stroke();
+      g.fillStyle = rgba(f.t.color, f.sel ? 1 : 0.6); // the handle that stretches it
+      roundRect(g, f.x1 - 2, f.y0 + h / 2 - Math.min(9, h / 2 - 2), 4, Math.min(18, h - 4), 2); g.fill();
+      if (w < 46) continue;
+      const txt = 'Grup' + (f.fx ? ' · efektli' : '') + size, top = f.y0 - 15 < HDR ? f.y0 + 1 : f.y0 - 15;
+      g.font = `600 10px ${FONT}`;
+      const tw = g.measureText(txt).width + 12;
+      if (tw > w && !size) continue;
+      g.fillStyle = rgba(f.t.color, f.sel ? 0.95 : 0.6);
+      roundRect(g, Math.max(GUT + 2, x), top, tw, 14, 4); g.fill();
+      g.fillStyle = 'rgba(12,6,20,0.92)';
+      g.fillText(txt, Math.max(GUT + 2, x) + 6, top + 10.5);
+    }
   }
 
   down(e) {
@@ -304,6 +383,11 @@ export class Roll {
     }
     if (this.flowing) { this.linesDown(e, x, y); return; }
     let hit = this.noteAt(x, y);
+    if (tr.kind === 'synth' && !e.ctrlKey) {
+      const f = e.button === 2 ? !hit && this.frameAt(x, y) : e.button === 0 && this.frameEdge(x, y, hit);
+      if (f && e.button === 0) { this.startStretch(f.id, x); return; }
+      if (f || (e.button === 2 && hit?.n.g)) { const id = f ? f.id : hit.n.g; this.selectGroup(id); app.openGroupMenu(id, e.clientX, e.clientY); return; }
+    }
     // 2+ notes selected: grab anywhere inside their box (between the notes too) to move them all
     const box = !hit && e.button === 0 && !e.ctrlKey && tr.kind === 'synth' && this.inSelBox(x, y);
     if (box) hit = { n: this.selAnchor(), edge: false };
@@ -321,13 +405,9 @@ export class Roll {
       return;
     }
     if (hit) {
-      if (e.ctrlKey) {
-        if (this.sel.has(hit.n)) this.sel.delete(hit.n); else this.sel.add(hit.n);
-        this.dirty = true;
-        return;
-      }
-      if (!this.sel.has(hit.n)) { this.sel.clear(); this.sel.add(hit.n); }
-      if (!box) {
+      if (e.ctrlKey) { this.toggleSel(hit.n); return; }
+      if (!this.sel.has(hit.n)) { this.sel.clear(); this.toggleSel(hit.n); }
+      if (!box && !hit.n.g) {
         app.ui.drawLen = hit.n.l; // like FL: the last touched note sets the length for new ones
         app.toolsChanged?.();
       }
@@ -335,16 +415,16 @@ export class Roll {
       if (e.shiftKey && !hit.edge) { // shift-drag = copy
         app.beginEdit();
         began = true;
-        const copies = [...this.sel].map((n) => ({ ...n }));
-        tr.notes.push(...copies);
-        const map = new Map([...this.sel].map((n, i) => [n, copies[i]]));
+        const map = new Map([...this.sel].map((n) => [n, { ...n }]));
+        for (const t of app.p.tracks) if (t.kind === 'synth') t.notes.push(...t.notes.filter((n) => map.has(n)).map((n) => map.get(n)));
         hit.n = map.get(hit.n);
         this.sel.clear();
-        copies.forEach((c) => this.sel.add(c));
+        map.forEach((c) => this.sel.add(c));
+        regroup(map.values());
       }
       this.drag = {
         type: hit.edge ? 'resize' : 'move', anchor: hit.n, sx: x, sy: y, began, box,
-        orig: [...this.sel].map((n) => ({ n, s: n.s, p: n.p, l: n.l })),
+        orig: [...this.sel].filter((n) => !(hit.edge && n.g)).map((n) => ({ n, s: n.s, p: n.p, l: n.l })),
       };
       if (!hit.edge) app.preview(hit.n.p);
     } else if (e.ctrlKey) {
@@ -546,6 +626,19 @@ export class Roll {
   linesDown(e, x, y) {
     const app = this.app;
     const hit = e.button === 0 ? this.lineHit(x, y) : null;
+    const f = !e.ctrlKey && (e.button === 2 ? this.frameAt(x, y) : e.button === 0 && this.frameEdge(x, y, hit));
+    if (f) {
+      if (e.button === 0) this.startStretch(f.id, x); else { this.selectGroup(f.id); app.openGroupMenu(f.id, e.clientX, e.clientY); }
+      return;
+    }
+    if (hit?.n.g && !(e.ctrlKey && hit.kind === 'pitch')) { // a grouped line moves with its group
+      if (hit.t !== app.track) app.selectTrack(hit.t.id);
+      if (!this.sel.has(hit.n)) this.selectGroup(hit.n.g);
+      this.drag = { type: 'move', anchor: hit.n, sx: x, sy: y, began: false, orig: [...this.sel].map((n) => ({ n, s: n.s, p: n.p, l: n.l })) };
+      app.preview(hit.n.p);
+      this.dirty = true;
+      return;
+    }
     if (!hit) {
       if (e.button === 0 && e.ctrlKey) { this.drag = { type: 'band', sx: x, sy: y, x, y, base: new Set(this.sel) }; return; }
       if (e.button === 0 && this.inSelBox(x, y)) { // inside the selection's box: move them all
@@ -562,11 +655,7 @@ export class Roll {
     }
     const t = hit.t;
     if (hit.kind === 'pitch') {
-      if (e.ctrlKey) { // add / remove this line from the selection
-        if (this.sel.has(hit.n)) this.sel.delete(hit.n); else this.sel.add(hit.n);
-        this.dirty = true;
-        return;
-      }
+      if (e.ctrlKey) { this.toggleSel(hit.n); return; } // add / remove this line from the selection
       if (this.sel.has(hit.n) && this.sel.size > 1) { // grab the whole selection: moves in time and pitch
         this.drag = { type: 'move', anchor: hit.n, sx: x, sy: y, began: false, orig: [...this.sel].map((n) => ({ n, s: n.s, p: n.p, l: n.l })) };
         app.preview(hit.n.p);
@@ -581,8 +670,8 @@ export class Roll {
     } else if (hit.kind === 'corner') {
       this.drag = {
         type: 'lcorner', sx: x, began: false,
-        ends: t.notes.filter((n) => n.s + n.l === hit.T).map((n) => ({ n, l: n.l })),
-        starts: t.notes.filter((n) => n.s === hit.T).map((n) => ({ n, s: n.s, l: n.l })),
+        ends: t.notes.filter((n) => !n.g && n.s + n.l === hit.T).map((n) => ({ n, l: n.l })),
+        starts: t.notes.filter((n) => !n.g && n.s === hit.T).map((n) => ({ n, s: n.s, l: n.l })),
       };
     } else if (hit.kind === 'end') {
       this.drag = { type: 'lend', n: hit.n, sx: x, ol: hit.n.l, began: false };
@@ -631,6 +720,7 @@ export class Roll {
   }
 
   erase(n) {
+    if (n.g) return; // a group is deleted whole (Delete, or its right-click menu)
     const tr = this.app.track;
     const i = tr.notes.indexOf(n);
     if (i < 0) return;
@@ -667,10 +757,10 @@ export class Roll {
       else if (this.flowing) {
         const hit = this.lineHit(x, y);
         this.lineHover = hit;
-        cur = !hit ? (this.inSelBox(x, y) ? 'move' : this.nearMark(x) ? 'ew-resize' : 'grab') : hit.kind === 'pitch' ? (this.sel.has(hit.n) && this.sel.size > 1 ? 'move' : 'ns-resize') : 'ew-resize';
+        cur = this.frameEdge(x, y, hit) ? 'ew-resize' : hit?.n.g ? 'move' : !hit ? (this.inSelBox(x, y) ? 'move' : this.nearMark(x) ? 'ew-resize' : 'grab') : hit.kind === 'pitch' ? (this.sel.has(hit.n) && this.sel.size > 1 ? 'move' : 'ns-resize') : 'ew-resize';
       } else {
         const hit = this.noteAt(x, y);
-        cur = hit ? (hit.edge ? 'ew-resize' : 'grab') : app.track.kind === 'synth' && this.inSelBox(x, y) ? 'move'
+        cur = app.track.kind === 'synth' && this.frameEdge(x, y, hit) ? 'ew-resize' : hit ? (hit.edge ? 'ew-resize' : 'grab') : app.track.kind === 'synth' && this.inSelBox(x, y) ? 'move'
           : this.nearMark(x) ? 'ew-resize' : app.track.kind === 'synth' ? 'crosshair' : 'default';
       }
       this.cv.style.cursor = cur;
@@ -689,6 +779,8 @@ export class Roll {
     } else if (d.type === 'erase') {
       const hit = this.noteAt(x, y);
       if (hit) this.erase(hit.n);
+    } else if (d.type === 'stretch') {
+      this.stretchMove(x, e);
     } else if (d.type === 'band') {
       d.x = x; d.y = y;
       this.applyBand(d);
@@ -775,7 +867,11 @@ export class Roll {
         for (const n of tr.notes) if (!skip.has(n)) { t.add(n.s); t.add(n.s + n.l); }
       }
       let edges;
-      if (d.type === 'resize') { const a = d.orig.find((o) => o.n === d.anchor); edges = a ? [a.s + a.l] : []; } else {
+      if (d.type === 'stretch') {
+        edges = [d.s0 + d.len];
+        const size = stretchPlan(d.notes, d.len)?.size ?? d.len;
+        for (const k of [0.5, 1, 1.5, 2, 3, 4]) if (Number.isInteger(size * k)) t.add(d.s0 + size * k); // clean sizes: the rhythm stays exact
+      } else if (d.type === 'resize') { const a = d.orig.find((o) => o.n === d.anchor); edges = a ? [a.s + a.l] : []; } else {
         const m0 = this.stepAt(d.sx);
         let lo = Infinity, hi = -Infinity, near = null;
         for (const o of d.orig) {
@@ -839,7 +935,8 @@ export class Roll {
   }
   drawSelBox() {
     const b = this.drag?.type === 'band' ? null : this.selBox();
-    if (!b) return;
+    const first = this.sel.values().next().value;
+    if (!b || (first.g && [...this.sel].every((n) => n.g === first.g))) return; // one group: its own frame shows it
     const g = this.g, grab = this.drag?.box || (this.hover && !this.drag && this.inSelBox(this.hover.x, this.hover.y));
     g.fillStyle = `rgba(255,79,176,${grab ? 0.08 : 0.04})`;
     g.fillRect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
@@ -867,6 +964,7 @@ export class Roll {
         if (nx < x1 && nx + n.l * this.pps > x0 && ny < y1 && ny + this.row > y0) this.sel.add(n);
       }
     }
+    growSelection(this.app.p.tracks, this.sel);
   }
 
   // After an edit, drop notes left exactly on top of another one (same start and pitch).
@@ -1004,7 +1102,7 @@ export class Roll {
 
     const g = this.g;
     const hv = this.hover;
-    if (hv && !this.drag && active.kind === 'synth' && hv.x > GUT && hv.y > HDR && !this.noteAt(hv.x, hv.y)) {
+    if (hv && !this.drag && active.kind === 'synth' && hv.x > GUT && hv.y > HDR && !this.noteAt(hv.x, hv.y) && !this.frameEdge(hv.x, hv.y)) {
       const s = Math.floor(this.stepAt(hv.x));
       if (s >= 0 && s < app.p.bars * 16) {
         for (const p of this.placePitches(this.pitchAt(hv.y))) { // Akor: the whole chord
@@ -1019,6 +1117,7 @@ export class Roll {
         }
       }
     }
+    this.drawGroups();
     this.drawPastEnd();
     this.drawSnap();
     this.drawSelBox();
@@ -1217,6 +1316,7 @@ export class Roll {
     }
     if (I > 0) this.amb.drawSparks(g);
     if (active.kind === 'voice') this.drawTake(active);
+    this.drawGroups();
     this.drawSnap();
     this.drawSelBox();
     this.drawBand();
@@ -1587,7 +1687,10 @@ export class Roll {
     if (n < 2 || this.drag) return;
     const g = this.g;
     g.font = `500 11px ${FONT}`;
-    const txt = `${n} nota seçili · kutunun içinden sürükle: taşı · oklar: kaydır (Ctrl: akor/oktav) · Esc ya da boşa sağ tık: bırak`;
+    const all = [...this.sel], grouped = all.every((m) => m.g);
+    const txt = grouped
+      ? `Grup, ${n} nota · sürükle: taşı · sağ kenarını çek: kısalt/uzat · efektleri Ses & Efekt panelinde · Ctrl+U: çöz`
+      : `${n} nota seçili · kutunun içinden sürükle: taşı · oklar: kaydır (Ctrl: akor/oktav) · Ctrl+G: grupla · Esc ya da boşa sağ tık: bırak`;
     const w = g.measureText(txt).width + 16;
     g.fillStyle = 'rgba(9,8,15,0.85)';
     roundRect(g, GUT + 8, this.h - 28, w, 20, 6); g.fill();

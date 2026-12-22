@@ -1,6 +1,6 @@
-# Choir samples
+# Instrument samples
 
-The files in `src/audio/choir/` are the "Choir Aahs" and "Voice Oohs" samples from MuseScore_General.sf2 0.2 (https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/), extracted and converted to Ogg Vorbis (left/right pairs merged into stereo). They are used under the MIT license below; the notices are reproduced as that license requires.
+The files in `src/audio/instruments/` are recorded instruments from MuseScore_General 0.2 (https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/): choirs, pianos, organs, guitars, strings, winds, basses and mallets. A selection of the notes was extracted as Ogg Vorbis; left/right pairs were merged into stereo and long recordings shortened. They are used under the MIT license below; the notices are reproduced as that license requires.
 
 ---
 

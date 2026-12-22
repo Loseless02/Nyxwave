@@ -5,29 +5,18 @@ import { clipSource } from './stretch.js';
 import { getBuffer } from './samples.js';
 import { drumHit } from './drums.js';
 import { makeIR, satCurve, noiseBuffer } from './fx.js';
+import { Chain, CHANNEL_FX, GROUP_FX, ECHO_TIMES, colorCurve, toneHz } from './inserts.js';
 
-const toneHz = (v) => 150 * Math.pow(2, v * 7);
-export const ECHO_TIMES = { '1/8': 0.5, '3/16': 0.75, '1/4': 1, '1/2': 2 };
+// reverb type -> [send level, seconds, decay curve]
+export const SPACES = { room: [0.9, 1.2, 3.2], plate: [0.85, 1.8, 1.6], hall: [0.8, 2.6, 2.4], cathedral: [0.75, 6, 2.6] };
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
-// Drive + lo-fi share one waveshaper curve.
-function colorCurve(drive, lofi) {
-  if (drive <= 0.001 && lofi <= 0.001) return null;
-  const n = 2048, c = new Float32Array(n);
-  const k = 1 + drive * 12, norm = Math.tanh(k);
-  const steps = lofi > 0.001 ? Math.round(2 + Math.pow(1 - lofi, 2) * 60) : 0;
-  for (let i = 0; i < n; i++) {
-    let x = (i / (n - 1)) * 2 - 1;
-    if (drive > 0.001) x = Math.tanh(k * x) / norm;
-    if (steps) x = Math.round(x * steps) / steps;
-    c[i] = x;
-  }
-  return c;
-}
+const swell = (v) => Math.pow(4, 2 * (v ?? 0.5) - 1); // attack / release knobs: middle = the sound's own
 
 // Audio graph for one context (live or offline).
-//  channel: tone filter -> color (drive/lofi) -> [chorus] -> gain -> panner (stereo | 3D) -> bus
-//  sends from gain: room / hall reverb, own ping-pong echo.
+//  channel: tone filter -> color (drive/lofi) -> insert effects -> [chorus] -> gain -> panner (stereo | 3D) -> bus
+//  a note group with its own effects goes through a chain of its own first, into the channel's input
+//  sends from gain: reverb (room, hall, plate, cathedral), own ping-pong echo.
 export class Engine {
   constructor(ctx) {
     this.ctx = ctx;
@@ -35,6 +24,7 @@ export class Engine {
     this.bpm = 100;
     this.spatial = 'stereo';
     this.channels = new Map();
+    this.groups = new Map(); // 'track|group' -> { chain, key }
     const c = ctx;
 
     this.mix = c.createGain();
@@ -58,15 +48,16 @@ export class Engine {
     this.drumBus = c.createGain();
     this.drumBus.connect(this.mix);
 
-    const reverb = (sec, pow) => {
+    this.wet = 0.9;
+    this.reverb = (sec, pow) => {
       const inp = c.createGain();
       const hp = c.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 220;
       const conv = c.createConvolver(); conv.buffer = makeIR(c, sec, pow);
-      const out = c.createGain();
+      const out = c.createGain(); out.gain.value = this.wet;
       inp.connect(hp).connect(conv).connect(out).connect(this.mix);
       return { inp, out };
     };
-    this.rev = { room: reverb(1.2, 3.2), hall: reverb(2.6, 2.4) };
+    this.rev = { room: this.reverb(1.2, 3.2), hall: this.reverb(2.6, 2.4) }; // plate and cathedral: built when first used
 
     // 80s gated reverb for snares/claps
     this.gateIn = c.createGain();
@@ -88,15 +79,27 @@ export class Engine {
     this.mix.gain.setTargetAtTime(1 / (1 + m.warmth * 0.8), t, 0.02);
     this.slow = m.slow;
     const wet = 0.9 + Math.max(0, 1 - m.slow) * 2.2; // slowed => wetter; sped up stays as is
-    this.rev.room.out.gain.setTargetAtTime(wet, t, 0.05);
-    this.rev.hall.out.gain.setTargetAtTime(wet, t, 0.05);
+    this.wet = wet;
+    for (const r of Object.values(this.rev)) r.out.gain.setTargetAtTime(wet, t, 0.05);
     this.pumpAmt = m.pump;
     if (bpm) this.setTempo(bpm);
   }
 
   setTempo(bpm) {
     this.bpm = bpm;
-    for (const ch of this.channels.values()) if (ch.echo) this.echoTime(ch, ch.echoKey);
+    for (const ch of this.channels.values()) {
+      if (ch.echo) this.echoTime(ch, ch.echoKey);
+      if (ch.fx.s) ch.fx.update(ch.fx.s, this.bps);
+    }
+    for (const g of this.groups.values()) g.chain.update(g.chain.s, this.bps);
+  }
+  get bps() { return (this.bpm * this.slow) / 60; } // beats per second
+
+  // Beat-synced effects start their cycle here, so they land on the beat of the song.
+  sync(t) {
+    for (const ch of this.channels.values()) ch.fx.sync(t);
+    for (const g of this.groups.values()) g.chain.sync(t);
+    this.syncAt = t;
   }
 
   echoTime(ch, key) {
@@ -112,6 +115,7 @@ export class Engine {
     const c = this.ctx;
     const input = c.createBiquadFilter(); input.type = 'lowpass';
     const shaper = c.createWaveShaper();
+    const fx = new Chain(c, CHANNEL_FX);
     const gain = c.createGain();
     // always stereo from here on, so a mono synth can be split into two mirrored sources
     gain.channelCount = 2; gain.channelCountMode = 'explicit'; gain.channelInterpretation = 'speakers';
@@ -120,12 +124,10 @@ export class Engine {
     const shelf = c.createBiquadFilter(); shelf.type = 'highshelf'; shelf.frequency.value = 5500;
     const dist = c.createGain();
     const bus = track.kind === 'drums' ? this.drumBus : track.kind === 'voice' ? this.mix : this.melodic;
-    input.connect(shaper).connect(gain).connect(air).connect(shelf).connect(dist);
+    input.connect(shaper).connect(fx.in);
+    fx.out.connect(gain).connect(air).connect(shelf).connect(dist);
     if (track.kind === 'drums') this.gateOut.connect(gain); // the gated snare reverb follows the drums' volume, mute and solo
-    const room = c.createGain(), hall = c.createGain();
-    gain.connect(room).connect(this.rev.room.inp);
-    gain.connect(hall).connect(this.rev.hall.inp);
-    ch = { input, shaper, gain, air, shelf, dist, bus, room, hall, chorus: null, echo: null, orbit: null, route: null, curveKey: '' };
+    ch = { input, shaper, fx, gain, air, shelf, dist, bus, sends: {}, chorus: null, echo: null, orbit: null, route: null, curveKey: '' };
     this.channels.set(track.id, ch);
     return ch;
   }
@@ -154,14 +156,24 @@ export class Engine {
       const ck = `${(t.drive || 0).toFixed(2)}|${(t.lofi || 0).toFixed(2)}`;
       if (ck !== ch.curveKey) { ch.curveKey = ck; ch.shaper.curve = colorCurve(t.drive || 0, t.lofi || 0); }
       const far = 1 + 1.6 * Math.min(1, Math.hypot(t.pos?.x || 0, t.pos?.z || 0)); // far sources sit deeper in the room
-      const hallSend = t.spaceType === 'room' ? 0 : t.space * 0.8 * far;
-      const roomSend = t.spaceType === 'room' ? t.space * 0.9 * far : 0;
-      ch.room.gain.setTargetAtTime(roomSend, now, 0.02);
-      ch.hall.gain.setTargetAtTime(hallSend, now, 0.02);
+      this.applyReverb(ch, SPACES[t.spaceType] ? t.spaceType : 'hall', t.space * far);
+      ch.fx.update(t, this.bps);
       this.applyChorus(ch, t.chorus || 0);
       this.applyEcho(ch, t);
       this.applySpace(ch, t);
     }
+  }
+
+  // Each reverb is shared by all channels; a channel sends to the one it picked.
+  applyReverb(ch, type, amt) {
+    const c = this.ctx, now = c.currentTime;
+    if (!ch.sends[type]) {
+      this.rev[type] ||= this.reverb(SPACES[type][1], SPACES[type][2]);
+      ch.sends[type] = c.createGain();
+      ch.sends[type].gain.value = 0;
+      ch.gain.connect(ch.sends[type]).connect(this.rev[type].inp);
+    }
+    for (const [k, s] of Object.entries(ch.sends)) s.gain.setTargetAtTime(k === type ? amt * SPACES[k][0] : 0, now, 0.02);
   }
 
   applyChorus(ch, amt) {
@@ -179,7 +191,7 @@ export class Engine {
         const lg = c.createGain(); lg.gain.value = 0.0028;
         const p = c.createStereoPanner(); p.pan.value = pan;
         lfo.connect(lg).connect(d.delayTime);
-        ch.shaper.connect(d).connect(p).connect(wet);
+        ch.fx.out.connect(d).connect(p).connect(wet);
         lfo.start();
         nodes.push(lfo);
       }
@@ -314,22 +326,79 @@ export class Engine {
     }
   }
 
-  playNote(track, midi, t, dur, vel) {
-    const env = { atk: Math.pow(4, 2 * (track.atk ?? 0.5) - 1), rel: Math.pow(4, 2 * (track.rel ?? 0.5) - 1) };
-    const out = this.channel(track).input;
+  // n: the note itself when it comes from the song; a grouped one carries its group's effects.
+  playNote(track, midi, t, dur, vel, n = null) {
+    const ch = this.channel(track), gfx = n?.g && n.fx ? n.fx : null;
+    const out = gfx ? this.groupIn(track, n.g, gfx) : ch.input;
+    const env = { atk: swell(track.atk) * swell(gfx?.atk), rel: swell(track.rel) * swell(gfx?.rel), bps: this.bps };
+    const key = midi;
+    midi = clamp(midi + 12 * (track.oct || 0), 0, 127);
+    const from = (track.glide || 0) > 0.001 ? this.glideFrom(ch, key, t) : 0;
+    const glide = from ? { from, time: 0.02 + 0.4 * track.glide * track.glide } : null;
+    const play = (o, cents, v) => this.voice(track, midi, t, dur, v, o, this.detune + (track.fine || 0) + cents, env, glide);
+    const thick = track.uni || 0;
+    if (thick <= 0.001) return play(out, 0, vel);
+    // Kalınlık: two more voices, a little out of tune, one on each side
+    const sides = (out.nyxSides ||= [-0.8, 0.8].map((pan) => { const p = this.ctx.createStereoPanner(); p.pan.value = pan; p.connect(out); return p; }));
+    const cents = 5 + 22 * thick, v = vel * (0.35 + 0.4 * thick);
+    const all = [play(out, 0, vel * (1 - 0.25 * thick)), play(sides[0], -cents, v), play(sides[1], cents, v)];
+    return { get end() { return Math.max(...all.map((x) => x.end)); }, release: (rt) => all.forEach((x) => x.release(rt)), kill: () => all.forEach((x) => x.kill()) };
+  }
+
+  // Kayma: how far off (in cents) a note starts: at the nearest note of the ones just before it.
+  glideFrom(ch, midi, t) {
+    if (!ch.now || Math.abs(ch.now.t - t) > 0.004) { ch.before = ch.now; ch.now = { t, keys: [] }; }
+    ch.now.keys.push(midi);
+    if (!ch.before || t - ch.before.t > 4 || t < ch.before.t) return 0;
+    return 100 * ch.before.keys.map((k) => k - midi).reduce((a, b) => (Math.abs(b) < Math.abs(a) ? b : a));
+  }
+
+  voice(track, midi, t, dur, vel, out, detune, env, glide) {
     if (track.preset?.startsWith('smp:')) {
       const buf = getBuffer(track.preset.slice(4));
       if (!buf) return silentVoice();
-      return sampleVoice(this.ctx, buf, midi, t, dur, vel, out, this.detune, env, { root: track.root ?? 60, oneShot: track.oneShot, loop: track.loop });
+      return sampleVoice(this.ctx, buf, midi, t, dur, vel, out, detune, env, { root: track.root ?? 60, oneShot: track.oneShot, loop: track.loop, glide });
     }
     const p = PRESETS[track.preset] || PRESETS.neonLead;
-    if (p.multi) { // recorded choir: the nearest sample, pitched and looped while the note is held
+    if (p.multi) { // a recorded instrument: the nearest sample, pitched and (if it can be held) looped
       const z = zoneFor(p.multi, midi);
       if (!z) { loadMulti(p.multi); return silentVoice(); }
-      return sampleVoice(this.ctx, z.buf, midi, t, dur, vel * p.lvl, out, this.detune + z.corr, { atk: env.atk, rel: env.rel * 2.4 },
-        { root: z.root, loop: true, loopStart: z.loopStart, loopEnd: z.loopEnd });
+      return sampleVoice(this.ctx, z.buf, midi, t, dur, vel * p.lvl, out, detune + z.corr, p.r ? env : { ...env, rel: env.rel * 2.4 },
+        { root: z.root, loop: z.loopEnd > 0, loopStart: z.loopStart, loopEnd: z.loopEnd, dec: z.dec, a: p.a, r: p.r, glide });
     }
-    return synthVoice(this.ctx, p, midi, t, dur, vel, out, this.detune, env);
+    return synthVoice(this.ctx, p, midi, t, dur, vel, out, detune, env, glide);
+  }
+
+  // The input of a note group's own effect chain on a channel.
+  groupIn(track, id, fx) {
+    const k = `${track.id}|${id}`;
+    let g = this.groups.get(k);
+    if (!g) {
+      g = { chain: new Chain(this.ctx, GROUP_FX), key: '' };
+      g.chain.out.connect(this.channel(track).input);
+      g.chain.origin = this.syncAt;
+      this.groups.set(k, g);
+    }
+    const key = JSON.stringify(fx);
+    if (key !== g.key) {
+      const vol = (fx.vol ?? 0.75) / 0.75, gain = g.chain.out.gain;
+      if (g.key) gain.setTargetAtTime(vol * vol, this.ctx.currentTime, 0.02); else gain.value = vol * vol;
+      g.key = key;
+      g.chain.update(fx, this.bps);
+    }
+    return g.chain.in;
+  }
+
+  // A group knob was turned: chains already playing follow at once. Chains of groups that are
+  // gone are let go.
+  updateGroups(tracks) {
+    const live = new Map();
+    for (const t of tracks) for (const n of t.notes || []) if (n.g && n.fx) live.set(`${t.id}|${n.g}`, [t, n]);
+    for (const [k, g] of this.groups) {
+      const it = live.get(k);
+      if (it) this.groupIn(it[0], it[1].g, it[1].fx);
+      else { g.chain.dispose(); this.groups.delete(k); }
+    }
   }
 
   // One-shot of a library sound through a channel (key pads, previews).

@@ -91,8 +91,9 @@ export class Live {
         // history is pushed once per loop pass by the recorder, not per note.
         // Playing the same note again on a later pass replaces it instead of stacking a hidden copy.
         const t = rec.track;
-        t.notes = t.notes.filter((n) => !(n.s === rec.start && rec.midis.includes(n.p)));
-        for (const m of rec.midis) t.notes.push({ s: rec.start, l, p: m, v: rec.vel });
+        const kept = t.notes.filter((n) => n.g && n.s === rec.start).map((n) => n.p); // a note group is not edited
+        t.notes = t.notes.filter((n) => n.g || !(n.s === rec.start && rec.midis.includes(n.p)));
+        for (const m of rec.midis) if (!kept.includes(m)) t.notes.push({ s: rec.start, l, p: m, v: rec.vel });
         app.changed();
       }
     }
