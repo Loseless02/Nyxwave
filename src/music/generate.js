@@ -105,8 +105,8 @@ export function autoFill(project, style, onlyBar = null) {
 
 export function setDrumStyle(drums, style) {
   const pat = DRUMS[style] || DRUMS.drive;
-  for (const row of Object.keys(drums.pattern)) {
-    drums.pattern[row] = Array.from({ length: 16 }, (_, i) => (pat[row]?.includes(i) ? (row === 'kick' && i === 0 ? 2 : 1) : 0));
+  for (const [row, old] of Object.entries(drums.pattern)) {
+    drums.pattern[row] = old.map((_, i) => (pat[row]?.includes(i % 16) ? (row === 'kick' && i % 16 === 0 ? 2 : 1) : 0));
   }
 }
 

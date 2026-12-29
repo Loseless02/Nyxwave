@@ -1,4 +1,4 @@
-import { DRUM_ROWS, defaultRows } from './audio/drums.js';
+import { DRUM_ROWS, defaultRows, MAX_PAT_BARS } from './audio/drums.js';
 import { applyProgression, autoFill, PROGRESSIONS } from './music/generate.js';
 import { regroup } from './music/groups.js';
 
@@ -55,7 +55,7 @@ export function newProject(demo = true) {
       {
         id: 'drums', name: 'Davul', kind: 'drums', kit: '80s', color: '#A98BFF', mute: false, solo: false,
         vol: 0.8, tone: 1, space: 0.1, echo: 0, ...FX, spaceType: 'room', pos: { x: 0, y: -0.1, z: -0.35 },
-        pattern: Object.fromEntries(DRUM_ROWS.map((r) => [r.id, Array(16).fill(0)])),
+        pattern: normPattern(null),
         rows: defaultRows(),
       },
       {
@@ -89,6 +89,7 @@ export function normalize(p) {
     const bt = known.get(t.id) || known.get(t.base);
     const nt = { ...bt, ...t, pos: { ...bt.pos, ...(t.pos || {}) } };
     if (bt.rows) nt.rows = Object.fromEntries(Object.entries(bt.rows).map(([k, v]) => [k, { ...v, ...(t.rows?.[k] || {}) }]));
+    if (bt.pattern) nt.pattern = normPattern(t.pattern);
     out.tracks.push(nt);
   }
   // built-in channels the user deleted stay deleted (p.removed)
@@ -126,10 +127,15 @@ function normPart(q) {
 // different lanes play together.
 export const MAX_LANES = 6;
 const num = (v, def, lo, hi) => (Number.isFinite(+v) && v !== null && v !== '' ? Math.max(lo, Math.min(hi, +v)) : def);
+// A drum pattern with every drum in it, all the same length (whole bars); empty without src.
+function normPattern(src) {
+  const longest = Math.max(1, ...DRUM_ROWS.map((r) => src?.[r.id]?.length || 0));
+  const len = 16 * Math.min(MAX_PAT_BARS, Math.ceil(longest / 16));
+  return Object.fromEntries(DRUM_ROWS.map((r) => [r.id, Array.from({ length: len }, (_, k) => { const v = src?.[r.id]?.[k]; return [1, 2, 3, 4].includes(v) ? v : 0; })]));
+}
 function normBeats(list) {
   if (!Array.isArray(list)) return [];
   const lane = (b) => Math.max(0, Math.min(MAX_LANES - 1, Math.round(+b.lane) || 0));
-  const pat = (src) => Object.fromEntries(DRUM_ROWS.map((r) => [r.id, Array.from({ length: 16 }, (_, k) => [0, 1, 2].includes(src?.[r.id]?.[k]) ? src[r.id][k] : 0)]));
   const bars = (v) => Math.max(16, Math.round((+v || 16) / 16) * 16);
   return list.filter((b) => b && (b.pat || b.smp || b.merged?.parts?.length)).map((b, i) => (b.merged ? {
     // beats joined into one clip ("Birleştir"): each part keeps its pattern, place and lane
@@ -143,7 +149,7 @@ function normBeats(list) {
       span: bars(b.merged.span),
       parts: b.merged.parts.filter((pt) => pt && pt.pat).map((pt, j) => ({
         id: String(pt.id || ''), name: String(pt.name || `Beat ${j + 1}`), o: Math.max(0, Math.round(+pt.o) || 0),
-        lane: Math.max(0, Math.min(MAX_LANES - 1, Math.round(+pt.lane) || 0)), n: bars(pt.n), pat: pat(pt.pat),
+        lane: Math.max(0, Math.min(MAX_LANES - 1, Math.round(+pt.lane) || 0)), n: bars(pt.n), pat: normPattern(pt.pat),
       })),
     },
   } : b.smp ? {
@@ -162,7 +168,7 @@ function normBeats(list) {
     s: Math.max(0, Math.round(+b.s) || 0),
     n: bars(b.n),
     lane: lane(b),
-    pat: pat(b.pat),
+    pat: normPattern(b.pat),
   }));
 }
 
@@ -194,7 +200,7 @@ export const newBeatId = (beats) => {
   while (beats.some((b) => b.id === 'b' + k)) k++;
   return 'b' + k;
 };
-export const copyPattern = (pat) => Object.fromEntries(DRUM_ROWS.map((r) => [r.id, [...(pat[r.id] || Array(16).fill(0))]]));
+export const copyPattern = (pat) => normPattern(pat);
 
 // Colours for added channels: clearly apart from the built-in ones, so their lines don't blur together.
 const COPY_COLORS = ['#7CF29A', '#5DA9FF', '#FF7AE0', '#C3FF5D', '#B49BFF', '#FFD24F', '#FF8A5C', '#5DF2D6'];

@@ -364,11 +364,14 @@ details.fx summary:hover { color: var(--text); }
 .piano .b .hk { bottom: auto; top: 50%; color: #e0b6f5; }
 
 /* drums */
+.beatlen { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.beatlen .seg { flex-wrap: nowrap; }
+.beatlen[hidden], .rolltools .seg[hidden], .seg button[hidden], #snap[hidden] { display: none; }
 .drumbar { display: flex; align-items: center; gap: 5px; margin-bottom: 6px; flex-wrap: wrap; }
 .drumbar .knob { flex-direction: row; gap: 4px; }
 .drumbar .knob svg { width: 28px; height: 28px; }
 .drumbar .knob .k-out { margin: 0; }
-.drumgrid { display: grid; grid-template-columns: 62px repeat(16, minmax(10px, 1fr)); gap: 3px; align-items: center; }
+.drumgrid { display: grid; grid-template-columns: fit-content(92px) repeat(16, minmax(9px, 1fr)); gap: 3px; align-items: center; }
 .drumgrid .rn { color: var(--muted); font-size: 11.5px; text-align: left; padding: 2px 4px; border-radius: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .drumgrid .rn:hover { color: var(--text); background: var(--raise); }
 .drumgrid .rn.sel { color: #fff; background: rgba(169, 139, 255, 0.18); }
@@ -379,6 +382,8 @@ details.fx summary:hover { color: var(--text); }
 .drumgrid .st.v1 { background: var(--violet); box-shadow: 0 0 6px rgba(169, 139, 255, 0.45); }
 .drumgrid .st.v2 { background: #e1d6ff; box-shadow: 0 0 10px rgba(200, 180, 255, 0.75); }
 .drumgrid .st.now { outline: 1px solid rgba(255, 255, 255, 0.5); }
+.drumbar + .seg { margin-bottom: 6px; }
+.drumgrid .st.dbl { background-image: linear-gradient(90deg, transparent 44%, #1a1626 44% 56%, transparent 56%); }
 .drumtweak { display: flex; align-items: center; gap: 4px; margin-top: 10px; flex-wrap: wrap; }
 .drumtweak .dtop { display: flex; align-items: center; gap: 10px; flex-basis: 100%; margin-bottom: 4px; }
 .drumtweak .dtop .muted { font-size: 12px; min-width: 60px; }

@@ -1,8 +1,8 @@
 import { SCALES, snapToScale, mod12, diatonic } from '../music/theory.js';
-import { DRUM_ROWS } from '../audio/drums.js';
+import { BASIC_DRUMS } from '../audio/drums.js';
 import { drumAt } from '../audio/transport.js';
 
-const DRUM_PCS = [0, 2, 4, 5, 7, 9]; // with the drum channel selected: C D E F G A -> drum rows
+const DRUM_PCS = [0, 2, 4, 5, 7, 9]; // with the drum channel selected: C D E F G A -> the basic drums
 
 // Live playing: computer keys, piano clicks and MIDI, with optional capture into the roll.
 export class Live {
@@ -50,7 +50,7 @@ export class Live {
     const tr = app.track, e = app.engine, now = e.ctx.currentTime;
     if (tr.kind === 'drums') {
       const r = DRUM_PCS.indexOf(mod12(midi));
-      if (r >= 0) this.drum(DRUM_ROWS[r].id, vel);
+      if (r >= 0) this.drum(BASIC_DRUMS[r], vel);
       this.held.set(id, { midis: [], handles: [], drum: true });
       return;
     }

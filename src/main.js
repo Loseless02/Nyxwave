@@ -4,7 +4,7 @@ import { Transport, stepDur, drumAt, drumLayers } from './audio/transport.js';
 import { Voice, CHARACTERS } from './audio/voice.js';
 import { renderSong, encodeWav } from './audio/render.js';
 import { PRESETS, PRESET_CATS, KITS } from './audio/presets.js';
-import { DRUM_ROWS } from './audio/drums.js';
+import { DRUM_ROWS, DRUM_CATS, BASIC_DRUMS, isDouble, isStrong, patLen, setPatLen } from './audio/drums.js';
 import { KEY_NAMES, SCALES, prefersFlat, detectChord, resolveChord, chordLabel, roman, diatonic, inScale, mod12, midiName, scaleDeg, shiftInScale, chordRoman, QUALITIES, pcName } from './music/theory.js';
 import { PROGRESSIONS, STYLES, applyProgression, autoFill, melodyIdea, randomProgression, setDrumStyle } from './music/generate.js';
 import { Roll } from './ui/roll.js';
@@ -50,7 +50,7 @@ const app = {
   p: load(),
   settings,
   // cue: channel ids waiting to come in / drop out at the next chord (the → button)
-  ui: { active: 'lead', mode: 'scale', octave: 4, drawLen: 2, selSet: new Set(), cursor: 0, style: 'drive', withSong: true, drumRow: 'kick', fxOpen: false, beat: null, beatSet: new Set(), cue: new Set() },
+  ui: { active: 'lead', mode: 'scale', octave: 4, drawLen: 2, selSet: new Set(), cursor: 0, style: 'drive', withSong: true, drumRow: 'kick', drumBar: 0, drumGap: 1, fxOpen: false, beat: null, beatSet: new Set(), cue: new Set() },
   rec: { on: false, a: 0, b: 32 },
   hist: new History(), // undo for the mode you're in (Melodi / Şarkı)
   histOther: new History(), // and for the other one
@@ -119,7 +119,13 @@ app.preview = (midi) => {
 app.seek = (step) => { app.ensureAudio(); stopRecIfAny(); app.transport.play(step); renderPlay(); };
 app.liveChanged = () => { pianoDirty = true; roll.dirty = true; };
 app.recInfo = () => (app.rec.on ? { a: app.rec.a, b: app.rec.b, q: settings.rec.q } : null);
-app.toolsChanged = () => seg($('#len'), app.ui.drawLen, (v) => { app.ui.drawLen = +v; app.toolsChanged(); });
+// The length buttons: how long a drawn note is; on the drum grid, how far apart a dragged row of hits is.
+app.toolsChanged = () => {
+  const drums = app.track.kind === 'drums', key = drums ? 'drumGap' : 'drawLen';
+  $('#len').title = drums ? 'Sürükleyince vuruşların arası' : '';
+  for (const b of $('#len').children) b.hidden = drums ? +b.dataset.v > 4 : +b.dataset.v < 1;
+  seg($('#len'), app.ui[key], (v) => { app.ui[key] = +v; app.toolsChanged(); });
+};
 app.drumsChanged = () => renderDrums();
 app.takeSteps = () => {
   const t = app.voice?.take;
@@ -205,6 +211,8 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
 }
 
+app.toast = toast;
+
 function seg(el, value, onPick) {
   for (const b of el.querySelectorAll('button')) {
     b.setAttribute('role', 'radio');
@@ -275,6 +283,7 @@ function renderHeader() {
 }
 // Song length. A beat pulled past the end grows the song to any length, so that one shows too.
 function renderBars() {
+  renderBeatLen();
   const song = app.p.mode === 'song', n = app.p.bars, fit = contentBars();
   const list = [...new Set([...BAR_CHOICES, ...(song ? SONG_BAR_CHOICES : []), n])].sort((a, b) => a - b);
   $('#bars').replaceChildren(...list.map((v) => h('option', { value: v, selected: v === n }, `${v} ölçü`)),
@@ -598,8 +607,7 @@ function selectTrack(id) {
   app.ui.selSet.clear();
   if (app.track.kind === 'synth') roll.centerOn(app.track);
   if (app.rec.on) toast(`Şimdi ${app.track.name} kaydediliyor`);
-  renderTracks(); renderSound(); buildPiano(); renderTools(); scene?.render(); renderSceneControls();
-  roll.dirty = true;
+  renderTracks(); renderSound(); buildPiano(); renderTools(); renderDrums(); scene?.render(); renderSceneControls();
 }
 app.selectTrack = selectTrack;
 
@@ -905,7 +913,7 @@ function renderSound() {
     if (t.id === 'lead') row.prepend(h('button', { class: 'btn accent', onclick: () => doMelody() }, 'Melodi fikri'));
     kids.push(row);
   }
-  B.sound.replaceChildren(...kids);
+  B.sound.replaceChildren(...kids.filter(Boolean));
 }
 
 function renderMaster() {
@@ -924,9 +932,19 @@ function knobToSpeed(u) { return Math.round((u < 0 ? 1 + u * 0.3 : 1 + u) * 100)
 function speedToKnob(s) { return s < 1 ? (s - 1) / 0.3 : s - 1; }
 
 // ---------------------------------------------------------------- roll tools / view
+let noteHelp = null;
+const DRUM_HELP = ['Soldaki isme tıkla: sesi dinle ve seç', 'Kareye tıkla: vuruş koy · tekrar tıkla ya da sağ tık: sil',
+  'Yana sürükle: sıra sıra vuruş koy (araları üstteki 1/16, 1/8, 1/4 kadar) · 1/32: bir kareye iki hızlı vuruş', 'Shift+tık: güçlü vuruş',
+  'Beat 1, 2, 4, 8: beat kaç ölçü sürsün, sonra baştan tekrar eder (soluk kareler tekrarlardır)',
+  'Ctrl+teker: yakınlaştır · Shift+teker: yana kaydır · orta tuşla sürükle: gez', 'Seçili sesin seviyesi, perdesi ve uzunluğu Davul panelinde'].join('\n');
 function renderTools() {
   seg($('#mode'), app.ui.mode, (v) => { app.ui.mode = v; renderTools(); buildPiano(); });
-  seg($('#len'), app.ui.drawLen, (v) => { app.ui.drawLen = +v; renderTools(); });
+  const drums = app.track.kind === 'drums', help = $('.rolltools .help');
+  $('#mode').hidden = $('#snap').hidden = drums; // scale and magnet are about notes
+  noteHelp ??= help.title;
+  help.title = drums ? DRUM_HELP : noteHelp;
+  app.toolsChanged();
+  renderBeatLen();
   $('#oct').textContent = 'Oktav ' + app.ui.octave;
   applyView();
   renderLoop();
@@ -1046,7 +1064,8 @@ let bigPrev = '';
 function updateBig(pos) {
   let txt = '', sub = '';
   const live = app.live.notes();
-  if (live.length) {
+  if (roll.drums) txt = ''; // it would cover the drum grid
+  else if (live.length) {
     txt = detectChord(live, app.flat) || '';
   } else if (pos != null) {
     const bar = Math.floor(pos / 16), c = app.p.chords[bar], ch = resolveChord(app.p, c);
@@ -1231,6 +1250,34 @@ function playChord(c, dur = 0.9) {
 
 // ---------------------------------------------------------------- drums
 let drumCells = [], drumNames = {}, paint = null;
+// Hear a drum and make it the one the Davul panel's knobs work on.
+app.pickDrum = (id, hear = true) => {
+  if (hear) {
+    app.ensureAudio();
+    app.engine.drum(app.p.tracks.find((t) => t.kind === 'drums'), id, app.engine.ctx.currentTime, 0.9);
+    roll.grid.flash(id);
+  }
+  if (app.ui.drumRow !== id) { app.ui.drumRow = id; renderDrums(); }
+};
+// How many bars the beat runs before it repeats (over the drum grid).
+function renderBeatLen() {
+  const box = $('#beatlen'), tg = drumTarget();
+  box.hidden = app.track.kind !== 'drums' || !tg;
+  if (box.hidden) return;
+  seg(box, patLen(tg.pat) / 16, (v) => setBeatLen(+v));
+  // Melodi: a beat longer than the loop would never be heard to its end
+  for (const b of box.querySelectorAll('button')) b.disabled = !tg.beat && +b.dataset.v > app.p.bars;
+}
+function setBeatLen(bars) {
+  const { pat, beat } = drumTarget(), len = bars * 16, was = patLen(pat);
+  if (len === was) return;
+  if (beat && beat.s + len > MAX_BARS * 16) { toast(`Şarkı en çok ${MAX_BARS} ölçü olabilir`); return; }
+  app.beginEdit();
+  setPatLen(pat, len);
+  if (beat) beat.n = Math.max(beat.n, len); // the clip shows the whole beat
+  app.beatsChanged();
+  toast(len > was ? `Beat ${bars} ölçü oldu: her ölçüyü ayrı değiştirebilirsin` : `Beat ${bars} ölçüye kısaldı · Ctrl+Z geri alır`);
+}
 // What the Davul panel edits: Melodi's drum grid, or in Şarkı mode the selected beat clip.
 function drumTarget() {
   if (app.p.mode !== 'song') return { pat: app.p.tracks.find((t) => t.kind === 'drums').pattern, beat: null };
@@ -1239,6 +1286,8 @@ function drumTarget() {
 }
 function renderDrums() {
   const dr = app.p.tracks.find((t) => t.kind === 'drums'), tg = drumTarget();
+  renderBeatLen();
+  roll.dirty = true;
   layout.setTitle('drums', tg?.beat ? 'Davul · ' + tg.beat.name : 'Davul');
   const swing = knob({ label: 'Swing', value: app.p.swing, def: 0, color: '#a98bff', title: 'Swing: sekizlikleri sallandırır', onInput: (v) => { app.p.swing = v; autosave(app.p); } }).el;
   drumCells = Array.from({ length: 16 }, () => []);
@@ -1250,51 +1299,56 @@ function renderDrums() {
     B.drums.replaceChildren(
       h('p', { class: 'note' }, mb ? `${mb.name}: ${mb.merged.parts.length} beat tek klipte. Burada düzenlemek için şeritte sağ tık › Ayır; hepsi eski yerine döner.`
         : many ? `${app.ui.beatSet.size} klip seçili: birini sürükle, hepsi birlikte taşınır; ucundan çek, hepsi uzar. Ctrl+C / Ctrl+V: kopyala, yapıştır · Ctrl+D: çoğalt. Sağ tık: birleştir ya da sil.`
-          : 'Şarkıda davul, nota alanının üstündeki beat şeridindeki çubuklardan çalar. Düzenlemek için bir beat\'e tıkla.'),
+          : 'Şarkıda davul, nota alanının üstündeki beat şeridindeki çubuklardan çalar. Düzenlemek için bir beat\'e tıkla ya da Davul kanalını seçip doğrudan nota alanına vuruş koy.'),
       h('div', { class: 'row' },
         h('button', { class: 'btn accent', onclick: () => addBeat(dr.pattern, null) }, "Melodi'deki beat'i ekle"),
         h('button', { class: 'btn', onclick: () => addBeat(null, null) }, 'Boş beat ekle')),
       h('div', { class: 'drumbar' }, h('span', { class: 'grow' }), swing));
     return;
   }
-  const pat = tg.pat;
+  const pat = tg.pat, bars = patLen(pat) / 16;
+  const base = 16 * (app.ui.drumBar = Math.min(app.ui.drumBar, bars - 1)); // the bar shown here
   const top = h('div', { class: 'drumbar' },
     ...STYLES.map((s) => h('button', { class: 'btn sm', title: `${s.name} davul düzeni`, onclick: () => { app.beginEdit(); setDrumStyle({ pattern: pat }, s.id); app.changed(); renderDrums(); } }, s.name)),
     h('button', { class: 'btn sm', onclick: () => { app.beginEdit(); for (const k in pat) pat[k].fill(0); app.changed(); renderDrums(); } }, 'Temizle'),
     app.p.mode === 'loop' ? h('button', { class: 'btn sm accent', title: 'Bu beat\'i şarkıya çubuk olarak ekle (şarkının sonuna). Şarkı modunda sürükle, ucundan çekip uzat.', onclick: () => sendToSong(false) }, 'Şarkıya aktar') : null,
+    app.track.kind === 'drums' ? null : h('button', { class: 'btn sm', title: 'Nota alanında aç: tüm davul sesleri, daha geniş yer', onclick: () => selectTrack('drums') }, 'Büyük aç'),
     h('span', { class: 'grow' }),
     swing);
+  const barPick = bars > 1 ? segOf(Array.from({ length: bars }, (_, i) => [i, i ? String(i + 1) : '1. ölçü']), app.ui.drumBar, (v) => { app.ui.drumBar = +v; renderDrums(); }, 'Gösterilen ölçü') : null;
+  const cellClass = (s, v) => `st${s % 4 === 0 ? ' q' : ''}${v ? (isStrong(v) ? ' v2' : ' v1') : ''}${isDouble(v) ? ' dbl' : ''}`;
   const grid = h('div', { class: 'drumgrid', role: 'grid', 'aria-label': 'Davul adımları' });
-  for (const row of DRUM_ROWS) {
+  // the basic drums, and any other one this beat uses; all of them are in the note area
+  for (const row of DRUM_ROWS.filter((r) => BASIC_DRUMS.includes(r.id) || r.id === app.ui.drumRow || pat[r.id].some(Boolean))) {
     const name = h('button', {
       class: 'rn' + (app.ui.drumRow === row.id ? ' sel' : ''), title: 'Seç ve dinle',
-      onclick: () => { app.ui.drumRow = row.id; app.ensureAudio(); app.engine.drum(dr, row.id, app.engine.ctx.currentTime, 0.9); renderDrums(); },
+      onclick: () => app.pickDrum(row.id),
     }, row.name);
     drumNames[row.id] = name;
     grid.append(name);
     for (let s = 0; s < 16; s++) {
-      const v = pat[row.id][s];
-      const cell = h('button', { class: `st${s % 4 === 0 ? ' q' : ''}${v ? ' v' + v : ''}`, 'aria-label': `${row.name} ${s + 1}. adım`, 'aria-pressed': String(!!v) });
+      const v = pat[row.id][base + s];
+      const cell = h('button', { class: cellClass(s, v), 'aria-label': `${row.name} ${s + 1}. adım`, 'aria-pressed': String(!!v) });
       const apply = (val) => {
-        pat[row.id][s] = val;
-        cell.className = `st${s % 4 === 0 ? ' q' : ''}${val ? ' v' + val : ''}`;
+        pat[row.id][base + s] = val;
+        cell.className = cellClass(s, val);
         cell.setAttribute('aria-pressed', String(!!val));
-        if (tg.beat) roll.dirty = true; // the clip's dots
+        roll.dirty = true; // the drum grid, the clip's dots
         renderTracks(); // the channel's "filled" mark
       };
       cell.addEventListener('pointerdown', (e) => {
         e.preventDefault();
         app.beginEdit();
-        const cur = pat[row.id][s];
-        const val = e.shiftKey || e.button === 2 ? (cur === 2 ? 0 : 2) : cur ? 0 : 1;
+        const cur = pat[row.id][base + s];
+        const val = e.shiftKey || e.button === 2 ? (isStrong(cur) ? 0 : isDouble(cur) ? 4 : 2) : cur ? 0 : 1;
         paint = { row: row.id, val };
         apply(val);
-        if (val) { app.ensureAudio(); app.engine.drum(dr, row.id, app.engine.ctx.currentTime, val === 2 ? 1 : 0.72); }
+        if (val) { app.ensureAudio(); app.engine.drum(dr, row.id, app.engine.ctx.currentTime, isStrong(val) ? 1 : 0.72); }
         autosave(app.p);
       });
       cell.addEventListener('pointerenter', () => { if (paint && paint.row === row.id) { apply(paint.val); autosave(app.p); } });
       cell.addEventListener('contextmenu', (e) => e.preventDefault());
-      cell.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); app.beginEdit(); apply(pat[row.id][s] ? 0 : 1); autosave(app.p); } });
+      cell.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); app.beginEdit(); apply(pat[row.id][base + s] ? 0 : 1); autosave(app.p); } });
       drumCells[s].push(cell);
       grid.append(cell);
     }
@@ -1312,11 +1366,12 @@ function renderDrums() {
     knob({ label: 'Uzunluk', value: rp.decay, min: 0.3, max: 2.5, def: 1, color: '#a98bff', fmt: (v) => v.toFixed(1) + '×', onInput: setRow('decay') }).el,
     h('span', { class: 'note' }, 'Shift+tık: vurgulu vuruş'));
   const b = tg.beat;
-  const info = b ? h('p', { class: 'note' }, `${b.name}: ${b.s / 16 + 1}. ölçüden başlar, ${b.n / 16} kez çalar. Burada değiştirdiğin her tekrarına yansır. Şeritte ucundan çek: uzat.`) : null;
-  B.drums.replaceChildren(...[info, top, grid, tweak].filter(Boolean));
+  const info = b ? h('p', { class: 'note' }, `${b.name}: ${b.s / 16 + 1}. ölçüden başlar, ${b.n / 16} ölçü sürer. Burada değiştirdiğin her tekrarına yansır. Şeritte ucundan çek: uzat.`) : null;
+  B.drums.replaceChildren(...[info, top, barPick, grid, tweak].filter(Boolean));
 }
 window.addEventListener('pointerup', () => { paint = null; });
 app.drumFlash = (row) => {
+  roll.grid.flash(row);
   const el = drumNames[row];
   if (!el) return;
   el.classList.add('hit');
@@ -1413,7 +1468,7 @@ function addBeat(src, at, n = null, lane = 0) {
   const s = at ?? laneEnd(lane);
   if (s + 16 > max) { toast(`Şarkı en çok ${MAX_BARS} ölçü olabilir`); return; }
   app.beginEdit();
-  const len = n ?? 16 * (src ? Math.min(p.other?.bars || 4, 8) : 4);
+  const len = n ?? (src ? Math.max(patLen(src), 16 * Math.min(p.other?.bars || 4, 8)) : 64);
   const b = { id: newBeatId(p.beats), s, n: Math.min(len, max - s), lane, pat: copyPattern(src || {}) };
   b.name = 'Beat ' + b.id.slice(1);
   p.beats.push(b);
@@ -1422,6 +1477,7 @@ function addBeat(src, at, n = null, lane = 0) {
   app.beatsChanged();
   toast(`${b.name}: ${s / 16 + 1}. ölçü. Sürükle: taşı · ucundan çek: tekrarlayarak uzat`);
 }
+app.newBeatAt = (s) => addBeat(null, s, 16, roll.dropSpot(roll.X(s), -1, 16).lane); // on a lane with room
 function removeBeat(b) {
   app.beginEdit();
   app.p.beats = app.p.beats.filter((x) => x !== b);
@@ -1548,7 +1604,7 @@ function updateDrumNow(pos) {
   let s = -1;
   if (pos != null) {
     const tg = drumTarget(), hit = tg && drumLayers(app.p, Math.floor(pos)).find((l) => l[0] === tg.pat);
-    if (hit) s = hit[1];
+    if (hit) s = hit[1] - app.ui.drumBar * 16; // another bar than the one shown: none
   }
   if (s === drumNow) return;
   drumCells[drumNow]?.forEach((c) => c.classList.remove('now'));
@@ -1573,7 +1629,7 @@ function renderPads() {
       h('span', { class: 'pk' }, String(i)), h('span', { class: 'pn' }, padLabel(p)));
     el.addEventListener('pointerdown', (e) => { if (e.button === 0) { e.preventDefault(); hitPad(i); } });
     el.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); hitPad(i); } });
-    el.addEventListener('contextmenu', (e) => { e.preventDefault(); openPadMenu(i, e.clientX, e.clientY); });
+    el.addEventListener('contextmenu', (e) => { e.preventDefault(); openPadMenu(i); });
     padEls[i] = el;
     return el;
   }));
@@ -1594,22 +1650,21 @@ function flashPad(i) {
   el.classList.add('hit');
 }
 app.padFlash = (row) => { for (let i = 1; i <= 9; i++) { const p = settings.pads[i]; if (p?.t === 'drum' && p.r === row) flashPad(i); } };
-function openPadMenu(i, x, y) {
-  const pop = $('#popover');
-  const set = (v) => { settings.pads[i] = v; saveUi(); closePop(); renderPads(); };
-  pop.setAttribute('role', 'menu');
-  pop.replaceChildren(
-    h('div', { style: 'padding:4px 10px 6px;color:var(--muted);font-size:11px' }, `Pad ${i}`),
-    ...DRUM_ROWS.map((r) => h('button', { role: 'menuitem', onclick: () => set({ t: 'drum', r: r.id }) }, h('span', {}, 'Davul'), h('b', { style: 'font:500 13px var(--font)' }, r.name))),
-    library.size ? h('hr') : null,
-    ...[...library.values()].map((s) => h('button', { role: 'menuitem', onclick: () => set({ t: 'smp', id: s.id }) }, h('span', {}, 'Ses'), h('b', { style: 'font:500 13px var(--font)' }, s.name))),
-    h('hr'),
-    h('button', { role: 'menuitem', onclick: () => { closePop(); pickAudioFiles(); } }, h('span', {}, 'Yeni ses yükle…')),
-    h('button', { role: 'menuitem', onclick: () => set(null) }, h('span', {}, 'Pedi boşalt')));
-  pop.hidden = false;
-  const r = pop.getBoundingClientRect();
-  pop.style.left = Math.min(x, innerWidth - r.width - 8) + 'px';
-  pop.style.top = Math.min(y, innerHeight - r.height - 8) + 'px';
+function openPadMenu(i) {
+  const p = settings.pads[i];
+  const cats = [
+    ...Object.keys(DRUM_CATS).map((c) => ({ name: c, items: DRUM_ROWS.filter((r) => r.cat === c).map((r) => ({ id: 'drum:' + r.id, name: r.name })) })),
+    { name: 'Yüklediğin sesler', items: [...[...library.values()].map((s) => ({ id: 'smp:' + s.id, name: s.name })), { id: 'load', name: 'Yeni ses yükle…' }] },
+    { name: 'Boş', items: [{ id: 'none', name: 'Pedi boşalt' }] },
+  ];
+  openSoundMenu(padEls[i], {
+    cats, current: p && `${p.t}:${p.r ?? p.id}`,
+    onPick: (id) => {
+      if (id === 'load') { pickAudioFiles(); return; }
+      settings.pads[i] = id.startsWith('drum:') ? { t: 'drum', r: id.slice(5) } : id.startsWith('smp:') ? { t: 'smp', id: id.slice(4) } : null;
+      saveUi(); renderPads();
+    },
+  });
 }
 
 // ---------------------------------------------------------------- sounds (user library)

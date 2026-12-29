@@ -1,17 +1,21 @@
 import { midiName, inScale, snapToScale, scaleDeg, shiftInScale, mod12, chordLabel, resolveChord, chordRoman } from '../music/theory.js';
-import { DRUM_ROWS } from '../audio/drums.js';
+import { DRUM_ROWS, isStrong, patLen } from '../audio/drums.js';
 import { dedupeNotes, MAX_BARS, MAX_LANES } from '../state.js';
 import { groupNotes, growSelection, regroup, stretchPlan } from '../music/groups.js';
 import { drumLayers } from '../audio/transport.js';
 import { getBuffer } from '../audio/samples.js';
 import { Ambient } from './ambient.js';
+import { DrumGrid, DRUM_GUT } from './drumgrid.js';
+import { FONT, rgba, roundRect } from './paint.js';
 
-const GUT = 58, RULER = 22; // RULER: bar-number strip (start point + play loop)
+const KEYS_W = 58, RULER = 22; // RULER: bar-number strip (start point + play loop)
 const CHORD_END = 52, LANE_H = 30; // chord strip ends at 52; Şarkı mode adds clip lanes under it
 let HDR = CHORD_END; // top of the note area: depends on the mode (see syncHdr)
+let GUT = KEYS_W; // left column: piano keys, or the wider drum names
 const DRUM_C = '#A98BFF';
 // beat clip dots: [drum rows, y inside the clip, radius]
-const BEAT_DOTS = [[['hat', 'open'], 12.5, 1.5], [['snare', 'clap'], 17.5, 1.9], [['kick', 'tom'], 22.5, 2.4]];
+const alike = (...ids) => DRUM_ROWS.filter((r) => ids.includes(r.like)).map((r) => r.id);
+const BEAT_DOTS = [[alike('hat', 'open'), 12.5, 1.5], [alike('snare', 'clap'), 17.5, 1.9], [alike('kick', 'tom'), 22.5, 2.4]];
 const SMP_C = '#3fe0e8'; // sample clips
 const peakCache = new Map(); // sample id -> 200 peak levels, for the clip's waveform
 function peaksOf(id) {
@@ -34,7 +38,6 @@ const LOOP_C = '#3fe0e8';
 const HOVER_C = '#ff4fb0'; // hovered key / row
 const SNAP_C = '#3fe0e8'; // magnet line
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
-const FONT = '"Bahnschrift", "Segoe UI Variable Text", "Segoe UI", sans-serif';
 const BLACK = new Set([1, 3, 6, 8, 10]);
 const HALF_MAX = 3; // longest half-glide between two notes, in steps
 const LEAD = 0.42; // the dot's place across the view while a loop flows by
@@ -46,7 +49,8 @@ const INTENSITY = { off: 0, soft: 0.55, full: 1 };
 //  lines: every voice as a glowing line gliding into the next note, over a synthwave
 //         backdrop that reacts to the beat. Lines can't be added here, only reshaped:
 //         drag a line up/down, drag a bend left/right, drag empty space to pan.
-// settings.view: 'auto' (piano when stopped, lines while playing) | 'piano' | 'lines'
+// With the Davul channel selected the piano view is the drum grid (drumgrid.js).
+// settings.view: 'auto' (piano when stopped, lines while playing; the drum grid stays) | 'piano' | 'lines'
 export class Roll {
   constructor(canvas, app) {
     this.cv = canvas;
@@ -65,6 +69,7 @@ export class Roll {
     this.dirty = true;
     this.disp = new WeakMap(); // note -> eased {s, l, p} for the lines view
     this.amb = new Ambient();
+    this.grid = new DrumGrid(this);
     this.lap = null; // the Melodi loop { a, b, len } while it flows by in the lines view, else null
     this.lead = 0; // where the playing dot sits across the view (0 left .. 1 right)
     this.played = 0; // steps heard since play started: the trail is never longer
@@ -95,7 +100,12 @@ export class Roll {
 
   get sel() { return this.app.ui.selSet; }
   get song() { return this.app.p.mode === 'song'; }
-  syncHdr() { HDR = this.song ? CHORD_END + this.lanes() * LANE_H + 2 : CHORD_END; }
+  syncHdr() {
+    HDR = this.song ? CHORD_END + this.lanes() * LANE_H + 2 : CHORD_END;
+    GUT = this.drums ? DRUM_GUT : KEYS_W;
+  }
+  get hdr() { return HDR; }
+  get drums() { return this.app.track.kind === 'drums' && !this.flowing; }
   // Clip lanes shown: the used ones, plus an empty one under them while a clip is dragged
   // (drop it there to stack it).
   lanes() {
@@ -107,7 +117,8 @@ export class Roll {
   }
   laneAt(y) { return Math.max(0, Math.min(MAX_LANES - 1, Math.floor((y - CHORD_END) / LANE_H))); }
   // Zoom out far enough to see the whole song, however long it is.
-  get minPps() { return Math.max(0.06, Math.min(6, (this.w - GUT - 24) / (this.app.p.bars * 16))); }
+  // (The drum grid stops earlier: its cells would get too thin to see.)
+  get minPps() { return Math.max(this.drums ? 1.2 : 0.06, Math.min(6, (this.w - GUT - 24) / (this.app.p.bars * 16))); }
   // Start point: where playback begins. While playing, the moving playhead is what you grab.
   get cursor() { return Math.min(this.app.ui.cursor || 0, this.app.p.bars * 16 - 1); }
   markX() { return this.X(this.pos ?? this.cursor); }
@@ -140,7 +151,7 @@ export class Roll {
   }
   get mode() {
     const v = this.app.settings.view || 'auto';
-    return v === 'auto' ? (this.pos != null ? 'lines' : 'piano') : v;
+    return v === 'auto' ? (this.pos != null && this.app.track.kind !== 'drums' ? 'lines' : 'piano') : v;
   }
   get flowing() { return this.mode === 'lines'; }
   get visSteps() { return (this.w - GUT) / this.pps; }
@@ -179,6 +190,7 @@ export class Roll {
 
   fitAll() {
     if (this.flowing) { this.lines = this.fitLines(); this.setX0(0); return; }
+    if (this.drums) { this.grid.scroll(0); this.setX0(0, true); return; }
     const r = this.noteRange(this.app.track.kind === 'synth' ? this.app.track : null) || this.noteRange() || { lo: 57, hi: 76 };
     const rows = (this.h - HDR) / this.edit.row;
     this.edit.top = Math.round((r.lo + r.hi) / 2 + rows / 2);
@@ -288,7 +300,7 @@ export class Roll {
   stepVisual(s) {
     const p = this.app.p;
     const dr = p.tracks.find((t) => t.kind === 'drums'), layers = dr && !dr.mute ? drumLayers(p, s) : [];
-    for (const row of DRUM_ROWS) if (layers.some(([pat, k]) => pat[row.id]?.[k])) { this.amb.trigger(row.id); this.app.padFlash?.(row.id); }
+    for (const row of DRUM_ROWS) if (layers.some(([pat, k]) => pat[row.id]?.[k])) { this.amb.trigger(row.like); this.app.padFlash?.(row.id); }
     for (const t of p.tracks) if (t.kind === 'synth' && !t.mute) for (const n of t.notes) if (n.s === s) this.fresh.add(n);
   }
 
@@ -411,7 +423,7 @@ export class Roll {
     if (e.button === 1) { // hold the middle button and drag: move the view any way, in both views
       e.preventDefault();
       const v = this.flowing ? this.linesView() : this.edit;
-      this.drag = { type: 'mpan', sx: x, sy: y, ox: this.x0t, ot: v.top };
+      this.drag = { type: 'mpan', sx: x, sy: y, ox: this.x0t, ot: v.top, og: this.grid.top };
       this.cv.style.cursor = 'grabbing';
       return;
     }
@@ -424,6 +436,7 @@ export class Roll {
       app.openChordPicker(bar, e.clientX, e.clientY);
       return;
     }
+    if (this.drums) { this.grid.down(e, x, y); return; }
     if (x < GUT) { // piano keys on the left: audition
       const p = this.pitchAt(y);
       app.live.on(p, 'mouse');
@@ -793,6 +806,7 @@ export class Roll {
     if (d?.type === 'mpan') {
       const v = this.flowing ? this.linesView() : this.edit;
       this.setX0(d.ox - (x - d.sx) / this.pps, true);
+      if (this.drums) { this.grid.scroll(d.og - (y - d.sy)); return; }
       v.top = Math.max(30, Math.min(127, d.ot + (y - d.sy) / v.row));
       this.top = v.top;
       this.dirty = true;
@@ -808,7 +822,7 @@ export class Roll {
         const L = app.p.loop;
         const onEdge = L && (Math.abs(x - this.X(L.a)) <= 6 || Math.abs(x - this.X(L.b)) <= 6);
         cur = x <= GUT ? 'default' : y < RULER && (this.nearMark(x) || onEdge || this.nearEnd(x)) ? 'ew-resize' : 'pointer';
-      } else if (x < GUT) cur = 'pointer';
+      } else if (x < GUT || this.drums) cur = 'pointer';
       else if (this.flowing) {
         const hit = this.lineHit(x, y);
         this.lineHover = hit;
@@ -823,6 +837,7 @@ export class Roll {
       return;
     }
     if (['cursor', 'loopEdge', 'ruler', 'barsEnd'].includes(d.type)) { this.rulerMove(e, x); return; }
+    if (d.type === 'drumPaint' || d.type === 'drumNames') { this.grid.move(x, y); return; }
     if (d.type === 'beatMove' || d.type === 'beatSize') { this.beatDrag(x, y, e.altKey); return; }
     if (d.type === 'beatBand') { d.x = x; d.y = y; this.applyBeatBand(d); this.dirty = true; return; }
     if (d.type === 'gutter') {
@@ -903,7 +918,8 @@ export class Roll {
     if ((d?.type === 'ruler' && !d.moved) || d?.type === 'cursor') {
       if (app.transport?.playing) app.seek(this.cursor);
     }
-    if (d?.began) this.dedupe();
+    if (d?.type === 'drumPaint') app.drumsChanged(); // the Davul panel shows the same beat
+    else if (d?.began) this.dedupe();
     try { this.cv.releasePointerCapture(e.pointerId); } catch { /* */ }
     this.dirty = true;
   }
@@ -1043,6 +1059,10 @@ export class Roll {
     const view = this.flowing ? this.linesView() : this.edit;
     if (e.ctrlKey && e.shiftKey) { // sideways only: just how wide the notes are
       this.zoomX(Math.exp(-(e.deltaY || e.deltaX) * 0.0018), x);
+    } else if (this.drums) {
+      if (e.ctrlKey) this.zoomX(Math.exp(-e.deltaY * 0.0018), x);
+      else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) this.setX0(this.x0t + (e.shiftKey ? e.deltaY : e.deltaX) / this.pps);
+      else this.grid.scroll(this.grid.top + e.deltaY * 0.6);
     } else if (e.ctrlKey) {
       // zoom around the cursor, both ways: far enough out to see a whole song and
       // every note top to bottom without scrolling
@@ -1091,9 +1111,12 @@ export class Roll {
     g.fillRect(0, 0, w, h);
     const lo = Math.floor(this.top - (h - HDR) / this.row) - 1;
     const hi = Math.ceil(this.top) + 1;
-    if (this.flowing) this.drawLines(lo, hi);
-    else this.drawEdit(lo, hi);
-    this.drawGutter(lo, hi);
+    if (this.drums) this.grid.draw();
+    else {
+      if (this.flowing) this.drawLines(lo, hi);
+      else this.drawEdit(lo, hi);
+      this.drawGutter(lo, hi);
+    }
     this.drawHeader();
   }
 
@@ -1187,9 +1210,6 @@ export class Roll {
       g.fillRect(Math.round(x), HDR, 1.5, this.h - HDR);
       g.fillStyle = 'rgba(255,255,255,0.08)';
       g.fillRect(Math.round(x) - 6, HDR, 6, this.h - HDR);
-    }
-    if (active.kind === 'drums') {
-      this.centerText(this.song ? 'Şarkıda davul üstteki beat şeridinden çalar · beat\'e tıkla, Davul panelinde düzenle' : 'Davul düzeni Davul panelinde · pad veya Numpad ile çal', 'rgba(169,139,255,0.8)');
     }
   }
 
@@ -1627,7 +1647,7 @@ export class Roll {
     }
   }
 
-  // Clip lanes. Beat clips: one bar of drum pattern, repeated over the clip's length; every hit
+  // Clip lanes. Beat clips: a drum pattern, repeated over the clip's length; every hit
   // is a dot (top: hats, middle: snare/clap, bottom: kick/tom; accents white). Sound clips: the
   // sound's waveform, repeated every `len` steps.
   drawBeats() {
@@ -1651,7 +1671,7 @@ export class Roll {
       const x = this.X(b.s), w = b.n * pps, y = y0 + b.lane * LANE_H + 2;
       if (x + w < GUT || x > this.w) continue;
       const sel = app.ui.beatSet.has(b.id) || app.ui.beat === b.id, on = at != null && at >= b.s && at < b.s + b.n;
-      const C = b.smp ? SMP_C : DRUM_C, every = b.smp ? b.len : b.merged ? b.merged.span : 16;
+      const C = b.smp ? SMP_C : DRUM_C, every = b.smp ? b.len : b.merged ? b.merged.span : patLen(b.pat);
       g.fillStyle = rgba(C, sel ? 0.32 : on ? 0.26 : 0.16);
       roundRect(g, x + 0.5, y, w - 1, hh, 5); g.fill();
       g.strokeStyle = sel ? '#fff' : rgba(C, on ? 0.95 : 0.6);
@@ -1683,12 +1703,12 @@ export class Roll {
         for (let i = from; i < to; i++) {
           const cx = x + (i + 0.5) * pps;
           // the patterns playing at this step: its own, or every part of a merged clip under it
-          const pats = b.pat ? [[b.pat, i % 16]] : b.merged.parts.flatMap((pt) => { const r = i % b.merged.span; return r >= pt.o && r < pt.o + pt.n ? [[pt.pat, (r - pt.o) % 16]] : []; });
+          const pats = b.pat ? [[b.pat, i % patLen(b.pat)]] : b.merged.parts.flatMap((pt) => { const r = i % b.merged.span; return r >= pt.o && r < pt.o + pt.n ? [[pt.pat, (r - pt.o) % patLen(pt.pat)]] : []; });
           for (const [rows, ly, rad] of BEAT_DOTS) {
-            let v = 0;
-            for (const id of rows) for (const [pat, k] of pats) v = Math.max(v, pat[id]?.[k] || 0);
+            let v = 0, strong = false;
+            for (const id of rows) for (const [pat, k] of pats) { v ||= pat[id][k]; strong ||= isStrong(pat[id][k]); }
             if (!v) continue;
-            g.fillStyle = v === 2 ? '#ffffff' : sel ? '#e9e1ff' : '#c4b2ff';
+            g.fillStyle = strong ? '#ffffff' : sel ? '#e9e1ff' : '#c4b2ff';
             g.beginPath(); g.arc(cx, y + ly, Math.min(rad, pps * 0.45 + 0.7), 0, Math.PI * 2); g.fill();
           }
         }
@@ -1785,17 +1805,6 @@ export class Roll {
   }
 }
 
-const rgbCache = new Map();
-function rgba(hex, a) {
-  let c = rgbCache.get(hex);
-  if (!c) {
-    const n = parseInt(hex.slice(1), 16);
-    c = `${(n >> 16) & 255},${(n >> 8) & 255},${n & 255}`;
-    rgbCache.set(hex, c);
-  }
-  return `rgba(${c},${Math.max(0, Math.min(1, a)).toFixed(3)})`;
-}
-
 // Snap into the scale in the direction of the drag, so one row up is always one scale step up.
 function snapDir(p, dir, key, scale) {
   if (!dir) return snapToScale(p, key, scale);
@@ -1807,15 +1816,4 @@ function nearest(arr, p) {
   let j = 0, d = 999;
   arr.forEach((n, i) => { const dd = Math.abs(n.p - p); if (dd < d) { d = dd; j = i; } });
   return j;
-}
-
-function roundRect(g, x, y, w, h, r) {
-  r = Math.max(0, Math.min(r, w / 2, h / 2));
-  g.beginPath();
-  g.moveTo(x + r, y);
-  g.arcTo(x + w, y, x + w, y + h, r);
-  g.arcTo(x + w, y + h, x, y + h, r);
-  g.arcTo(x, y + h, x, y, r);
-  g.arcTo(x, y, x + w, y, r);
-  g.closePath();
 }

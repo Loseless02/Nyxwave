@@ -1,4 +1,4 @@
-import { DRUM_ROWS } from './drums.js';
+import { DRUM_ROWS, isDouble, isStrong, patLen } from './drums.js';
 
 // step -> [{ track, note }]
 export function buildIndex(project) {
@@ -16,23 +16,23 @@ export function buildIndex(project) {
 export const stepDur = (project, slow) => 60 / (project.bpm * slow) / 4;
 
 // Every drum pattern playing at `step`, as [pattern, position in it, clip].
-// Melodi: the drum grid repeats every bar. Şarkı: beat clips, on any lane; clips stacked on
+// Melodi: the drum grid repeats over the loop. Şarkı: beat clips, on any lane; clips stacked on
 // different lanes all play together.
 export function drumLayers(project, step) {
   if (project.mode === 'song') {
     const out = [];
     for (const b of project.beats || []) {
       if (step < b.s || step >= b.s + b.n) continue;
-      if (b.pat) out.push([b.pat, (step - b.s) % 16, b]);
+      if (b.pat) out.push([b.pat, (step - b.s) % patLen(b.pat), b]);
       else if (b.merged) { // joined beats: every part under this step (the whole block repeats every span)
         const r = (step - b.s) % b.merged.span;
-        for (const pt of b.merged.parts) if (r >= pt.o && r < pt.o + pt.n) out.push([pt.pat, (r - pt.o) % 16, b]);
+        for (const pt of b.merged.parts) if (r >= pt.o && r < pt.o + pt.n) out.push([pt.pat, (r - pt.o) % patLen(pt.pat), b]);
       }
     }
     return out;
   }
   const dr = project.tracks.find((x) => x.kind === 'drums');
-  return dr ? [[dr.pattern, step % 16, null]] : [];
+  return dr ? [[dr.pattern, step % patLen(dr.pattern), null]] : [];
 }
 // One of them (the latest-starting clip), for things that write into a single pattern.
 export function drumAt(project, step) {
@@ -55,9 +55,13 @@ export function scheduleStep(e, project, idx, step, t, sd, onVoice, join = false
   const dr = project.tracks.find((x) => x.kind === 'drums');
   const layers = dr ? drumLayers(project, step) : [];
   for (const row of DRUM_ROWS) {
-    let v = 0; // stacked beats hitting the same drum on the same step play it once, the loudest
-    for (const [pat, s] of layers) v = Math.max(v, pat[row.id]?.[s] || 0);
-    if (v) e.drum(dr, row.id, t, v === 2 ? 1 : 0.72);
+    let vel = 0, twice = false; // stacked beats hitting the same drum on the same step play it once, the loudest
+    for (const [pat, s] of layers) {
+      const v = pat[row.id][s];
+      if (v) { vel = Math.max(vel, isStrong(v) ? 1 : 0.72); twice ||= isDouble(v); }
+    }
+    if (vel) e.drum(dr, row.id, t, vel);
+    if (twice) e.drum(dr, row.id, t + sd / 2, vel * 0.8);
   }
   const smp = project.tracks.find((x) => x.id === 'smp');
   for (const c of clipsAt(project, step)) {

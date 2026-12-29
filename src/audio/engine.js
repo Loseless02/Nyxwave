@@ -3,7 +3,7 @@ import { synthVoice, sampleVoice, silentVoice } from './synth.js';
 import { loadMulti, zoneFor } from './multisample.js';
 import { clipSource } from './stretch.js';
 import { getBuffer } from './samples.js';
-import { drumHit } from './drums.js';
+import { drumHit, KICKS } from './drums.js';
 import { makeIR, satCurve, noiseBuffer } from './fx.js';
 import { Chain, CHANNEL_FX, GROUP_FX, ECHO_TIMES, colorCurve, toneHz } from './inserts.js';
 
@@ -430,7 +430,7 @@ export class Engine {
     } else {
       drumHit(this.ctx, this, kind, t, vel, track.kit, this.channel(track).input, this.slow, row);
     }
-    if (kind === 'kick' && this.pumpAmt > 0 && this.channel(track).audible !== false) this.duck(t); // no pumping from a silenced kick
+    if (KICKS.has(kind) && this.pumpAmt > 0 && this.channel(track).audible !== false) this.duck(t); // no pumping from a silenced kick
   }
 
   // Metronome tick (straight to the mix, no channel effects).
