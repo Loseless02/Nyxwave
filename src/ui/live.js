@@ -1,6 +1,6 @@
 import { SCALES, snapToScale, mod12, diatonic } from '../music/theory.js';
 import { BASIC_DRUMS } from '../audio/drums.js';
-import { drumAt } from '../audio/transport.js';
+import { drumAt, trackSteps } from '../audio/transport.js';
 
 const DRUM_PCS = [0, 2, 4, 5, 7, 9]; // with the drum channel selected: C D E F G A -> the basic drums
 
@@ -87,13 +87,13 @@ export class Live {
         let len = pos - rec.start;
         if (len < -r.q / 2) len += r.b - r.a; // released after the loop wrapped
         let l = Math.max(r.q, Math.round(len / r.q) * r.q);
-        l = Math.min(l, r.b - rec.start);
+        const t = rec.track, room = trackSteps(app.p, t), s = rec.start % room; // a channel with its own length repeats
+        l = Math.min(l, r.b - rec.start, room - s);
         // history is pushed once per loop pass by the recorder, not per note.
         // Playing the same note again on a later pass replaces it instead of stacking a hidden copy.
-        const t = rec.track;
-        const kept = t.notes.filter((n) => n.g && n.s === rec.start).map((n) => n.p); // a note group is not edited
-        t.notes = t.notes.filter((n) => n.g || !(n.s === rec.start && rec.midis.includes(n.p)));
-        for (const m of rec.midis) if (!kept.includes(m)) t.notes.push({ s: rec.start, l, p: m, v: rec.vel });
+        const kept = t.notes.filter((n) => n.g && n.s === s).map((n) => n.p); // a note group is not edited
+        t.notes = t.notes.filter((n) => n.g || !(n.s === s && rec.midis.includes(n.p)));
+        for (const m of rec.midis) if (!kept.includes(m)) t.notes.push({ s, l, p: m, v: rec.vel });
         app.changed();
       }
     }

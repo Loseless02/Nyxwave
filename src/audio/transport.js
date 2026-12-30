@@ -1,13 +1,35 @@
 import { DRUM_ROWS, isDouble, isStrong, patLen } from './drums.js';
 
-// step -> [{ track, note }]
+// In Melodi a channel can have its own length (tr.own = { on, bars }) instead of the shared
+// one (project.bars): it repeats on its own while the others go on. Şarkı has one length.
+export const trackBars = (project, tr) => (project.mode !== 'song' && tr?.own?.on ? tr.own.bars : project.bars);
+export const trackSteps = (project, tr) => trackBars(project, tr) * 16;
+
+const MAX_CYCLE = 999;
+const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+// Bars until every channel is back at its start together (3 and 4 bars: 12). Without own
+// lengths that is project.bars. `counts` picks the channels that matter.
+export function cycleBars(project, counts = () => true) {
+  if (project.mode === 'song' || !project.tracks.some((t) => t.own?.on)) return project.bars;
+  const all = project.tracks.filter(counts).map((t) => trackBars(project, t));
+  const n = all.reduce((a, b) => (a * b) / gcd(a, b), all[0] || project.bars);
+  return n <= MAX_CYCLE ? n : Math.floor(MAX_CYCLE / project.bars) * project.bars;
+}
+// Channels with something to play, for cycleBars: what an exported loop has to hold.
+export const hasPart = (project, take) => (t) => (t.kind === 'synth' ? t.notes.some((n) => n.s < trackSteps(project, t))
+  : t.kind === 'drums' ? Object.values(t.pattern).some((r) => r.some(Boolean)) : !!take);
+
+// Notes by step, one map per channel length: [{ len, at: step -> [{ track, note }] }]
 export function buildIndex(project) {
-  const idx = new Map();
+  const idx = [];
   for (const tr of project.tracks) {
     if (tr.kind !== 'synth') continue;
+    const len = trackSteps(project, tr);
+    let g = idx.find((x) => x.len === len);
+    if (!g) idx.push(g = { len, at: new Map() });
     for (const n of tr.notes) {
-      if (!idx.has(n.s)) idx.set(n.s, []);
-      idx.get(n.s).push({ tr, n });
+      if (!g.at.has(n.s)) g.at.set(n.s, []);
+      g.at.get(n.s).push({ tr, n });
     }
   }
   return idx;
@@ -32,7 +54,7 @@ export function drumLayers(project, step) {
     return out;
   }
   const dr = project.tracks.find((x) => x.kind === 'drums');
-  return dr ? [[dr.pattern, step % patLen(dr.pattern), null]] : [];
+  return dr ? [[dr.pattern, (step % trackSteps(project, dr)) % patLen(dr.pattern), null]] : [];
 }
 // One of them (the latest-starting clip), for things that write into a single pattern.
 export function drumAt(project, step) {
@@ -46,11 +68,12 @@ export const clipsAt = (project, step) => (project.mode === 'song' ? (project.be
 // Schedule everything that starts on `step` at time `t`. Returns voice handles.
 // join: playback starts (or loops back) here, so sample clips already under way join in mid-way.
 export function scheduleStep(e, project, idx, step, t, sd, onVoice, join = false) {
-  const total = project.bars * 16;
   const add = (v) => { if (onVoice) onVoice(v); };
-  for (const { tr, n } of idx.get(step) || []) {
-    // not `onVoice?.(e.playNote(...))`: optional call would skip playNote when onVoice is missing
-    add(e.playNote(tr, n.p, t, Math.min(n.l, total - n.s) * sd, n.v ?? 0.8, n));
+  for (const { len, at } of idx) {
+    for (const { tr, n } of at.get(step % len) || []) {
+      // not `onVoice?.(e.playNote(...))`: optional call would skip playNote when onVoice is missing
+      add(e.playNote(tr, n.p, t, Math.min(n.l, len - n.s) * sd, n.v ?? 0.8, n));
+    }
   }
   const dr = project.tracks.find((x) => x.kind === 'drums');
   const layers = dr ? drumLayers(project, step) : [];
@@ -67,7 +90,7 @@ export function scheduleStep(e, project, idx, step, t, sd, onVoice, join = false
   for (const c of clipsAt(project, step)) {
     const into = (step - c.s) % c.len; // the clip repeats every `len` steps
     if (into && !join) continue;
-    const left = Math.min(c.len - into, c.s + c.n - step, total - step);
+    const left = Math.min(c.len - into, c.s + c.n - step, project.bars * 16 - step);
     add(e.playClip(smp, c, t, left * sd, into * sd * e.slow, clipFade(project, c, step - c.s, left, t, sd)));
   }
 }
@@ -130,7 +153,7 @@ export class Transport {
     if (!this.playing) return;
     const p = this.get(), ctx = this.e.ctx;
     if (!this.idx) this.idx = buildIndex(p);
-    const total = p.bars * 16;
+    const total = cycleBars(p) * 16;
     const ahead = ctx.currentTime + 0.12;
     const now = ctx.currentTime;
     for (const v of this.voices) if (v.end < now) this.voices.delete(v);

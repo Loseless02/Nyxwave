@@ -51,6 +51,11 @@ select, input[type="number"] {
 select { cursor: pointer; }
 /* sized for "999 ölçü", not for its longest option ("Bittiği yerde bitir ..."), which pushed the top bar past the window */
 #bars { width: 94px; }
+.barsbox { display: flex; flex-direction: column; gap: 2px; }
+.barsbox:has(.own:not([hidden])) #bars { padding-block: 1px; }
+.check.own { white-space: nowrap; gap: 5px; font-size: 12px; line-height: 16px; }
+.check.own input { width: 13px; height: 13px; margin: 0; }
+.check.own[hidden] { display: none; }
 .hzoom { display: flex; align-items: center; gap: 6px; color: var(--muted); }
 .hzoom svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 .hzoom input { width: 110px; accent-color: var(--pink); cursor: pointer; }
@@ -348,7 +353,8 @@ details.fx summary:hover { color: var(--text); }
 .oct span { min-width: 56px; text-align: center; font-variant-numeric: tabular-nums; }
 
 /* piano */
-.piano { position: relative; height: var(--piano-h); flex: none; padding: 0 10px 10px; }
+.piano { position: relative; height: calc(var(--piano-h) - 10px); flex: none; margin: 0 10px 10px; overflow-x: clip; }
+.piano.pan .w, .piano.pan .b { cursor: grabbing; }
 .piano .keys { position: relative; height: 100%; display: flex; }
 .piano .w, .piano .b { position: relative; border-radius: 0 0 6px 6px; cursor: pointer; transition: background 0.06s linear, box-shadow 0.06s linear; }
 .piano .w { flex: 1; background: linear-gradient(180deg, #cfcbdb, #b9b4c8); margin-right: 2px; }

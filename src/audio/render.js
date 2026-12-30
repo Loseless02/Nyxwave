@@ -1,5 +1,5 @@
 import { Engine } from './engine.js';
-import { buildIndex, scheduleStep, stepDur } from './transport.js';
+import { buildIndex, cycleBars, hasPart, scheduleStep, stepDur, trackSteps } from './transport.js';
 import { voiceChain } from './voice.js';
 import { loadMulti } from './multisample.js';
 import { PRESETS } from './presets.js';
@@ -9,7 +9,7 @@ export async function renderSong(project, take, sr = 44100) {
   await Promise.all(project.tracks.map((t) => loadMulti(PRESETS[t.preset]?.multi))); // recorded instruments ready
   const slow = project.master.slow;
   const sd = stepDur(project, slow);
-  const total = project.bars * 16;
+  const total = cycleBars(project, hasPart(project, take)) * 16;
   const len = total * sd + 3.5;
   const oc = new OfflineAudioContext(2, Math.ceil(len * sr), sr);
   const e = new Engine(oc);
@@ -34,11 +34,13 @@ export async function renderSong(project, take, sr = 44100) {
   const vt = project.tracks.find((x) => x.kind === 'voice');
   if (take && vt) {
     const chain = voiceChain(oc, e.channel(vt).input, vt);
-    const src = oc.createBufferSource();
-    src.buffer = take.buf;
-    src.playbackRate.value = slow / take.rate;
-    src.connect(chain.input);
-    src.start(0.05 + vt.startBar * 16 * sd);
+    for (let at = vt.startBar * 16; at === vt.startBar * 16 || at < total; at += trackSteps(project, vt)) { // again on every repeat
+      const src = oc.createBufferSource();
+      src.buffer = take.buf;
+      src.playbackRate.value = slow / take.rate;
+      src.connect(chain.input);
+      src.start(0.05 + at * sd);
+    }
   }
   return oc.startRendering();
 }

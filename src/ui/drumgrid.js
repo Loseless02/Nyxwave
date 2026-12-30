@@ -16,12 +16,20 @@ export class DrumGrid {
   constructor(roll) {
     this.r = roll;
     this.top = 0; // scrolled down by this many px
+    this.size = 1; // row height, set with the wheel over the names
     this.lit = new Map(); // row id -> when it was last played by hand
   }
 
   get app() { return this.r.app; }
-  get total() { return this.app.p.bars * 16; }
-  get rowH() { return Math.max(22, Math.min(34, (this.r.h - this.r.hdr) / DRUM_ROWS.length)); }
+  get total() { return this.app.bars * 16; }
+  get baseH() { return Math.max(22, Math.min(34, (this.r.h - this.r.hdr) / DRUM_ROWS.length)); }
+  get rowH() { return this.baseH * this.size; }
+  // Taller or lower rows; the one under the mouse stays there.
+  zoom(f, y) {
+    const at = (y - this.r.hdr + this.top) / this.rowH;
+    this.size = Math.max(14 / this.baseH, Math.min(64 / this.baseH, this.size * f));
+    this.scroll(at * this.rowH - (y - this.r.hdr));
+  }
   scroll(px) {
     this.top = Math.max(0, Math.min(DRUM_ROWS.length * this.rowH - (this.r.h - this.r.hdr), px));
     this.r.dirty = true;
