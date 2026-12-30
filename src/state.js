@@ -90,6 +90,7 @@ export function normalize(p) {
     const nt = { ...bt, ...t, pos: { ...bt.pos, ...(t.pos || {}) } };
     if (bt.rows) nt.rows = Object.fromEntries(Object.entries(bt.rows).map(([k, v]) => [k, { ...v, ...(t.rows?.[k] || {}) }]));
     if (bt.pattern) nt.pattern = normPattern(t.pattern);
+    if (t.own) nt.own = { on: !!t.own.on, bars: Math.max(1, Math.min(MAX_BARS, Math.round(+t.own.bars) || 4)) };
     out.tracks.push(nt);
   }
   // built-in channels the user deleted stay deleted (p.removed)

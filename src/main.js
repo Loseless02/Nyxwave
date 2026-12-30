@@ -1,6 +1,6 @@
 import { load, newProject, normalize, autosave, saveNow, History, dedupeNotes, cloneTrack, switchMode, partEnd, newBeatId, copyPattern, BAR_CHOICES, SONG_BAR_CHOICES, MAX_BARS, MAX_LANES, IS_MAIN, WINDOW_NO, projectStore, FX_DEFAULTS } from './state.js';
 import { Engine } from './audio/engine.js';
-import { Transport, stepDur, drumAt, drumLayers } from './audio/transport.js';
+import { Transport, stepDur, drumAt, drumLayers, trackBars, trackSteps, cycleBars, hasPart } from './audio/transport.js';
 import { Voice, CHARACTERS } from './audio/voice.js';
 import { renderSong, encodeWav } from './audio/render.js';
 import { PRESETS, PRESET_CATS, KITS } from './audio/presets.js';
@@ -59,6 +59,11 @@ const app = {
   voice: null,
   get track() { return this.p.tracks.find((t) => t.id === this.ui.active) || this.p.tracks[0]; },
   get flat() { return prefersFlat(this.p.key, this.p.scale); },
+  // Length in bars of the channel you're on: the shared one, or its own ("Kanala özel").
+  get bars() { return trackBars(this.p, this.track); },
+  stepsOf(t) { return trackSteps(this.p, t); },
+  // The chord strip repeats with the channel that plays the chords.
+  get chordBars() { return trackBars(this.p, this.p.tracks.find((t) => t.id === 'pad')); },
   vtrack() { return this.p.tracks.find((t) => t.kind === 'voice'); },
   midiName: (m) => midiName(m, prefersFlat(app.p.key, app.p.scale)),
 };
@@ -74,6 +79,9 @@ const loadSounds = () => Promise.all(app.p.tracks.map((t) => loadMulti(PRESETS[t
 if (IS_MAIN) setTimeout(() => addBackup(app.p, 'Açılışta'), 1500); // how the last session ended
 setInterval(() => addBackup(app.p, IS_MAIN ? 'Çalışırken' : `Çalışırken (pencere ${WINDOW_NO})`), 5 * 60 * 1000);
 
+// The vocal take from this step on (it repeats with its channel's length).
+let sangAt = null;
+const singFrom = (step, t) => { sangAt = step; app.voice.schedule(t, step % app.stepsOf(app.vtrack()), stepDur(app.p, app.engine.slow)); };
 app.ensureAudio = () => {
   if (!app.engine) {
     const ctx = new AudioContext({ latencyHint: 'interactive' });
@@ -82,12 +90,13 @@ app.ensureAudio = () => {
     app.engine.setSpatial(app.p.master.spatial || 'stereo', app.p.tracks);
     app.voice = new Voice(app.engine, () => app.vtrack());
     app.transport = new Transport(app.engine, () => app.p, {
-      onStart: (from, t) => { app.lastStart = t; app.voice.schedule(t, from, stepDur(app.p, app.engine.slow)); },
+      onStart: (from, t) => { app.lastStart = t; singFrom(from, t); },
       onLoop: (t, step) => {
-        app.voice.schedule(t, step, stepDur(app.p, app.engine.slow));
+        singFrom(step, t);
         if (app.rec.on) app.beginEdit(); // every loop pass is one undo step
       },
       onStep: (step, t) => {
+        if (step !== sangAt && step % app.stepsOf(app.vtrack()) === 0) singFrom(step, t); // the vocal's next repeat
         if (app.rec.on && settings.rec.metro && step % 4 === 0) app.engine.click(t, step % 16 === 0);
         if (step % 16 === 0 && app.ui.cue.size) fireCues(t);
       },
@@ -252,7 +261,7 @@ function togglePlay() {
   app.ensureAudio();
   if (app.voice.recording) { finishRec(); return; }
   if (app.transport.playing) {
-    const pos = app.transport.position(), total = app.p.bars * 16;
+    const pos = app.transport.position(), total = app.bars * 16;
     app.transport.stop();
     if (pos != null) app.ui.cursor = Math.floor(pos) % total;
   } else app.transport.play(roll.cursor);
@@ -284,11 +293,14 @@ function renderHeader() {
 // Song length. A beat pulled past the end grows the song to any length, so that one shows too.
 function renderBars() {
   renderBeatLen();
-  const song = app.p.mode === 'song', n = app.p.bars, fit = contentBars();
+  const song = app.p.mode === 'song', n = app.bars, fit = contentBars(), tr = app.track, own = !song && !!tr.own?.on;
   const list = [...new Set([...BAR_CHOICES, ...(song ? SONG_BAR_CHOICES : []), n])].sort((a, b) => a - b);
-  $('#bars').replaceChildren(...list.map((v) => h('option', { value: v, selected: v === n }, `${v} ölçü`)),
-    ...(song && fit && fit !== n ? [h('option', { value: 'fit' }, `Bittiği yerde bitir (${fit} ölçü)`)] : []));
-  $('#bars').title = song ? `Şarkının uzunluğu (en çok ${MAX_BARS} ölçü; beat ya da tekrar sona taşarsa kendisi uzar)` : 'Döngünün uzunluğu: Melodi modunda bu kadar ölçü tekrar eder';
+  $('#bars').replaceChildren(...(fit ? [h('option', { value: 'fit' }, `Bittiği yerde bitir (${fit} ölçü)`)] : []),
+    ...list.map((v) => h('option', { value: v, selected: v === n }, `${v} ölçü`)));
+  $('#ownbars').parentElement.hidden = song; // the song plays once, start to end: one length for all
+  $('#ownbars').checked = own;
+  $('#bars').style.borderColor = own ? tr.color : '';
+  $('#bars').title = own ? `Yalnız ${tr.name} kanalının uzunluğu: bu kadar ölçü çalıp kendi başına tekrar eder` : song ? `Şarkının uzunluğu (en çok ${MAX_BARS} ölçü; beat ya da tekrar sona taşarsa kendisi uzar)` : 'Döngünün uzunluğu: Melodi modunda bu kadar ölçü tekrar eder';
 }
 
 // ---- undo / redo buttons ----
@@ -351,11 +363,12 @@ function otherSnap() {
 // chords and its beat, after asking if the song already has something in it. The Davul panel's
 // "Şarkıya aktar" (withNotes false) only adds the beat after the song's last note or beat.
 function sendToSong(withNotes = true, ok = false) {
-  const p = app.p, song = p.other, len = p.bars * 16;
+  const p = app.p, song = p.other;
   if (p.mode !== 'loop' || !song) return;
-  const dr = p.tracks.find((t) => t.kind === 'drums');
+  const dr = p.tracks.find((t) => t.kind === 'drums'), drLen = app.stepsOf(dr);
+  const len = withNotes ? cycleBars(p, hasPart(p)) * 16 : drLen; // channels with their own length repeat until all end together
   const hasBeat = Object.values(dr.pattern).some((r) => r.some(Boolean));
-  const parts = withNotes ? p.tracks.filter((t) => t.kind === 'synth').map((t) => [t, t.notes.filter((n) => n.s < len)]).filter(([, ns]) => ns.length) : [];
+  const parts = withNotes ? p.tracks.filter((t) => t.kind === 'synth').map((t) => [t, t.notes.filter((n) => n.s < app.stepsOf(t))]).filter(([, ns]) => ns.length) : [];
   if (!parts.length && !hasBeat) { toast(withNotes ? 'Döngü boş: önce nota ya da beat yap' : 'Beat boş: önce Davul ızgarasına vuruş koy'); return; }
   const songHas = Object.values(song.notes).some((ns) => ns?.length) || song.beats.length > 0;
   if (withNotes && songHas && !ok) {
@@ -371,17 +384,24 @@ function sendToSong(withNotes = true, ok = false) {
   if (withNotes) { song.notes = {}; song.beats = []; song.chords = []; song.loop = null; song.cursor = 0; }
   for (const [t, ns] of parts) {
     const into = (song.notes[t.id] ||= []);
-    for (const n of ns) into.push({ ...n, s: at + n.s, l: Math.min(n.l, len - n.s), u: undefined });
+    for (let r = 0, T = app.stepsOf(t); r < len; r += T) {
+      const pass = ns.map((n) => ({ ...n, s: at + r + n.s, l: Math.min(n.l, T - n.s), u: undefined }));
+      if (r) regroup(pass);
+      into.push(...pass);
+    }
     song.notes[t.id] = dedupeNotes(into);
   }
   const bars = Math.ceil((at + len) / 16), wasEmpty = at === 0;
   while (song.chords.length < bars) song.chords.push(null);
-  if (withNotes) for (let i = 0; i < p.bars; i++) if (p.chords[i]) song.chords[at / 16 + i] = { ...p.chords[i] };
+  if (withNotes) for (let i = 0; i < len / 16; i++) { const c = p.chords[i % app.chordBars]; if (c) song.chords[at / 16 + i] = { ...c }; }
   let beat = null;
   if (hasBeat) {
-    beat = { id: newBeatId(song.beats), s: at, n: len, lane: 0, pat: copyPattern(dr.pattern) };
-    beat.name = 'Beat ' + beat.id.slice(1);
-    song.beats.push(beat);
+    const n = drLen % patLen(dr.pattern) ? drLen : len; // a beat cut short by the length starts over each time
+    for (let r = 0; r < len; r += n) {
+      beat = { id: newBeatId(song.beats), s: at + r, n, lane: 0, pat: copyPattern(dr.pattern) };
+      beat.name = 'Beat ' + beat.id.slice(1);
+      song.beats.push(beat);
+    }
   }
   song.bars = wasEmpty ? bars : Math.max(song.bars, bars); // an empty song becomes exactly this long
   autosave(p);
@@ -423,7 +443,7 @@ function toggleRecord() { if (app.rec.on) stopRecord(); else startRecord(); }
 function startRecord() {
   app.ensureAudio();
   stopRecIfAny();
-  const o = settings.rec, total = app.p.bars * 16;
+  const o = settings.rec, total = app.bars * 16;
   const a = Math.min((o.start || 0) * 16, total - 16);
   const len = o.bars ? Math.min(o.bars * 16, total - a) : total - a;
   app.rec = { on: true, a, b: a + len };
@@ -461,7 +481,7 @@ function openRecMenu(x, y) {
       segOf([['1', '1'], ['2', '2'], ['4', '4'], ['8', '8'], ['0', 'Şarkı']], String(o.bars), (v) => { o.bars = +v; save(); }, 'Döngü uzunluğu (ölçü)')),
     h('div', { class: 'frow' }, h('span', {}, 'Başlangıç'),
       h('select', { 'aria-label': 'Döngünün başladığı ölçü', onchange: (e) => { o.start = +e.target.value; saveUi(); } },
-        Array.from({ length: app.p.bars }, (_, i) => h('option', { value: i, selected: i === (o.start || 0) }, `${i + 1}. ölçü`)))),
+        Array.from({ length: app.bars }, (_, i) => h('option', { value: i, selected: i === (o.start || 0) }, `${i + 1}. ölçü`)))),
     h('div', { class: 'frow' }, h('span', {}, 'Hizalama'),
       segOf([['1', '1/16'], ['2', '1/8'], ['4', '1/4']], String(o.q), (v) => { o.q = +v; save(); }, 'Notaları hizala')),
     h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: o.countIn, onchange: (e) => { o.countIn = e.target.checked; saveUi(); } }), 'Başlamadan 4 vuruş say'),
@@ -492,20 +512,43 @@ function afterKeyChange() {
 function setBars(nb, undo = true) {
   const p = app.p;
   nb = Math.max(1, Math.min(MAX_BARS, nb));
-  if (nb === p.bars) return;
+  if (nb === app.bars) { renderBars(); return; }
   if (undo) app.beginEdit();
-  while (p.chords.length < nb) p.chords.push(null);
-  p.bars = nb;
+  putBars(nb);
   app.changed();
   renderBars();
   renderMic();
 }
 app.setBars = setBars;
-// The bar where the notes (and, in Şarkı, the beat clips) run out.
+// Sets the length you see: the channel's own one, or the one the other channels share.
+function putBars(nb) {
+  const p = app.p, o = p.mode !== 'song' && app.track.own;
+  while (p.chords.length < nb) p.chords.push(null);
+  if (o?.on) o.bars = nb; else p.bars = nb;
+}
+// "Kanala özel": the channel gets its own length. Switched off, that length is remembered.
+$('#ownbars').onchange = (e) => {
+  const tr = app.track;
+  app.beginEdit();
+  tr.own = { bars: tr.own?.bars || app.p.bars, on: e.target.checked };
+  while (app.p.chords.length < app.bars) app.p.chords.push(null);
+  app.changed();
+  roll.setX0(roll.x0t);
+  renderBars(); renderMic();
+  toast(tr.own.on ? `${tr.name} artık kendi uzunluğunda: ${tr.own.bars} ölçü. Yandaki listeden değiştir` : `${tr.name} yine ortak uzunlukta: ${app.p.bars} ölçü`);
+};
+// The bar where the notes (and, in Şarkı, the beat clips) run out: of the channel you're on if
+// it has its own length, else of all that share one.
 function contentBars() {
+  const p = app.p, song = p.mode === 'song', own = !song && app.track.own?.on;
   let end = 0;
-  for (const t of app.p.tracks) if (t.kind === 'synth') for (const n of t.notes) end = Math.max(end, n.s + n.l);
-  if (app.p.mode === 'song') for (const b of app.p.beats) end = Math.max(end, b.s + b.n);
+  for (const t of own ? [app.track] : p.tracks) if (t.kind === 'synth' && (own || song || !t.own?.on)) for (const n of t.notes) end = Math.max(end, n.s + n.l);
+  if (song) for (const b of p.beats) end = Math.max(end, b.s + b.n);
+  else if (own && app.track.kind === 'voice' && app.voice?.take) end = app.track.startBar * 16 + app.takeSteps();
+  else if (!end) { // only a beat
+    const dr = own ? app.track : p.tracks.find((t) => t.kind === 'drums');
+    if (dr?.kind === 'drums' && Object.values(dr.pattern).some((r) => r.some(Boolean))) end = patLen(dr.pattern);
+  }
   return Math.min(MAX_BARS, Math.ceil(end / 16));
 }
 $('#bars').onchange = (e) => setBars(e.target.value === 'fit' ? contentBars() : +e.target.value);
@@ -593,19 +636,22 @@ $('#win').onclick = (e) => {
 };
 
 // ---------------------------------------------------------------- tracks
+const ownText = (t) => (t.own?.on && app.p.mode !== 'song' ? `${t.own.bars} ölçü · ` : '');
 function trackSub(t) {
   if (t.kind === 'synth') {
     const src = t.preset?.startsWith('smp:') ? (t.preset.length > 4 ? sampleName(t.preset.slice(4)) : 'ses seçilmedi') : PRESETS[t.preset]?.name ?? '';
-    return `${src} · ${t.notes.length} nota`;
+    return `${ownText(t)}${src} · ${t.notes.length} nota`;
   }
-  if (t.kind === 'drums') return `${KITS[t.kit]?.name ?? ''} seti`;
-  return app.voice?.take ? `Kayıt · ${app.voice.take.buf.duration.toFixed(1)} sn` : 'Kayıt yok';
+  if (t.kind === 'drums') return `${ownText(t)}${KITS[t.kit]?.name ?? ''} seti`;
+  return app.voice?.take ? `${ownText(t)}Kayıt · ${app.voice.take.buf.duration.toFixed(1)} sn` : 'Kayıt yok';
 }
 function selectTrack(id) {
   if (app.ui.active === id) return;
   app.ui.active = id;
   app.ui.selSet.clear();
   if (app.track.kind === 'synth') roll.centerOn(app.track);
+  roll.setX0(roll.x0t); // the new channel may be shorter
+  renderBars();
   if (app.rec.on) toast(`Şimdi ${app.track.name} kaydediliyor`);
   renderTracks(); renderSound(); buildPiano(); renderTools(); renderDrums(); scene?.render(); renderSceneControls();
 }
@@ -975,6 +1021,15 @@ $('#octup').onclick = () => setOct(1);
 const LO = 24, HI = 96;
 let pianoKeys = new Map(), pianoDirty = true, litPrev = new Map();
 const keyLabel = (code) => (layoutMap?.get(code) || code.replace(/^Key|^Digit|^Numpad/, '').replace('Semicolon', 'Ş').replace('Quote', 'İ').replace('Comma', 'Ö').replace('Period', 'Ç').replace('Slash', '.').replace('BracketRight', 'Ü').replace('BracketLeft', 'Ğ')).toLocaleUpperCase('tr');
+// The bottom keys: settings.pianoZoom times as wide as the window, slid left by pianoX px.
+function placePiano(x = settings.pianoX || 0) {
+  const keys = $('#piano').firstChild, zoom = settings.pianoZoom || 1;
+  if (!keys) return;
+  keys.style.width = zoom * 100 + '%';
+  settings.pianoX = Math.max(0, Math.min(keys.offsetWidth * (1 - 1 / zoom), x));
+  keys.style.marginLeft = -settings.pianoX + 'px';
+}
+addEventListener('resize', () => placePiano());
 function buildPiano() {
   const keys = h('div', { class: 'keys' });
   const whites = [];
@@ -998,6 +1053,7 @@ function buildPiano() {
     pianoKeys.set(m, el);
   }
   $('#piano').replaceChildren(keys);
+  placePiano();
   litPrev = new Map();
   pianoDirty = true;
   $('#keyhint').textContent = app.track.kind === 'drums'
@@ -1013,19 +1069,43 @@ navigator.keyboard?.getLayoutMap?.().then((m) => { layoutMap = m; buildPiano(); 
     const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-m]');
     return el ? +el.dataset.m : null;
   };
+  let pan = null; // right button held: slide the keys left and right
+  box.addEventListener('contextmenu', (e) => e.preventDefault());
+  box.addEventListener('wheel', (e) => { // wider or narrower keys, around the one under the mouse
+    e.preventDefault();
+    const r = box.firstChild.getBoundingClientRect(), was = r.width, at = (e.clientX - r.left) / was;
+    settings.pianoZoom = Math.max(1, Math.min(6, (settings.pianoZoom || 1) * Math.exp(-(e.deltaY || e.deltaX) * 0.0018)));
+    placePiano();
+    const now = box.firstChild.getBoundingClientRect().width;
+    placePiano((settings.pianoX || 0) + at * (now - was));
+    clearTimeout(savePiano);
+    savePiano = setTimeout(saveUi, 400);
+  }, { passive: false });
+  let savePiano = 0;
   box.addEventListener('pointerdown', (e) => {
+    if (e.button === 2) {
+      box.setPointerCapture(e.pointerId);
+      pan = { x: e.clientX, from: settings.pianoX || 0 };
+      box.classList.add('pan');
+      return;
+    }
     const m = keyAt(e);
-    if (m == null) return;
+    if (m == null || e.button !== 0) return;
     box.setPointerCapture(e.pointerId);
     cur = m;
     app.live.on(m, 'p');
   });
   box.addEventListener('pointermove', (e) => {
+    if (pan) { placePiano(pan.from - (e.clientX - pan.x)); return; }
     if (cur == null) return;
     const m = keyAt(e);
     if (m != null && m !== cur) { app.live.off(cur, 'p'); cur = m; app.live.on(m, 'p'); }
   });
-  const end = () => { if (cur != null) app.live.off(cur, 'p'); cur = null; };
+  const end = () => {
+    if (pan) { pan = null; box.classList.remove('pan'); saveUi(); }
+    if (cur != null) app.live.off(cur, 'p');
+    cur = null;
+  };
   box.addEventListener('pointerup', end);
   box.addEventListener('pointercancel', end);
 }
@@ -1035,7 +1115,8 @@ function soundingAt(pos) {
   if (pos == null) return out;
   for (const t of app.p.tracks) {
     if (t.kind !== 'synth' || t.mute) continue;
-    for (const n of t.notes) if (n.s <= pos && pos < n.s + n.l) out.push({ p: n.p, c: t.color });
+    const at = pos % app.stepsOf(t);
+    for (const n of t.notes) if (n.s <= at && at < n.s + n.l) out.push({ p: n.p, c: t.color });
   }
   return out;
 }
@@ -1068,7 +1149,7 @@ function updateBig(pos) {
   else if (live.length) {
     txt = detectChord(live, app.flat) || '';
   } else if (pos != null) {
-    const bar = Math.floor(pos / 16), c = app.p.chords[bar], ch = resolveChord(app.p, c);
+    const bar = Math.floor(pos / 16) % app.chordBars, c = app.p.chords[bar], ch = resolveChord(app.p, c);
     if (ch) { txt = chordLabel(ch, app.flat); sub = chordRoman(c, ch); }
     else txt = detectChord(soundingAt(pos).map((s) => s.p), app.flat) || '';
   }
@@ -1185,7 +1266,7 @@ function renderLoop() {
 }
 app.loopChanged = () => { renderLoop(); autosave(app.p); roll.dirty = true; };
 function toggleLoop() {
-  const total = app.p.bars * 16;
+  const total = app.bars * 16;
   if (!app.p.loop) {
     const a = Math.floor(roll.cursor / 16) * 16;
     app.p.loop = { a, b: Math.min(total, a + 32), on: true };
@@ -1210,20 +1291,20 @@ app.openLoopMenu = openLoopMenu;
 // What a channel plays inside the loop is laid down again and again until the song ends
 // (whatever came after the loop on that channel is replaced). One undo step.
 function repeatLoop(tracks) {
-  const L = app.p.loop, total = app.p.bars * 16;
+  const L = app.p.loop, total = Math.max(...tracks.map(app.stepsOf, app));
   const a = L.a, b = Math.min(L.b, total), len = b - a;
   if (len <= 0 || b >= total) { toast('Döngü şarkının sonuna dayanıyor: sonrasında tekrar edecek yer yok'); return; }
   const parts = tracks.map((t) => [t, t.notes.filter((n) => n.s >= a && n.s < b)]).filter(([, ns]) => ns.length);
   if (!parts.length) { toast(`Döngü aralığında (${loopLabel(L)}) nota yok`); return; }
   app.beginEdit();
-  for (const [t] of parts) t.notes = t.notes.filter((n) => n.s < b || n.s >= total); // notes kept past the end stay
+  for (const [t] of parts) t.notes = t.notes.filter((n) => n.s < b || n.s >= app.stepsOf(t)); // notes kept past the end stay
   for (let off = len; a + off < total; off += len) {
     const copies = []; // of every channel, so a group across channels stays one group
     for (const [t, ns] of parts) {
       for (const n of ns) {
-        const s = n.s + off;
-        if (s >= total) continue;
-        const c = { ...n, s, l: Math.min(n.l, b - n.s, total - s), u: undefined };
+        const s = n.s + off, end = app.stepsOf(t);
+        if (s >= end) continue;
+        const c = { ...n, s, l: Math.min(n.l, b - n.s, end - s), u: undefined };
         copies.push(c);
         t.notes.push(c);
       }
@@ -1266,7 +1347,7 @@ function renderBeatLen() {
   if (box.hidden) return;
   seg(box, patLen(tg.pat) / 16, (v) => setBeatLen(+v));
   // Melodi: a beat longer than the loop would never be heard to its end
-  for (const b of box.querySelectorAll('button')) b.disabled = !tg.beat && +b.dataset.v > app.p.bars;
+  for (const b of box.querySelectorAll('button')) b.disabled = !tg.beat && +b.dataset.v > trackBars(app.p, app.p.tracks.find((t) => t.kind === 'drums'));
 }
 function setBeatLen(bars) {
   const { pat, beat } = drumTarget(), len = bars * 16, was = patLen(pat);
@@ -2021,7 +2102,7 @@ function renderMic() {
     h('div', {}, h('i'), app.voice?.recording ? 'Durdur' : 'Kaydet'));
   waveCanvas = h('canvas', { width: 700, height: 100, 'aria-label': 'Kayıt dalga biçimi' });
   const bars = h('select', { 'aria-label': 'Kaydın başladığı ölçü', onchange: (e) => { vt.startBar = +e.target.value; autosave(app.p); roll.dirty = true; } },
-    Array.from({ length: Math.max(app.p.bars, vt.startBar + 1) }, (_, i) => h('option', { value: i, selected: i === vt.startBar }, `${i + 1}. ölçüden`)));
+    Array.from({ length: Math.max(trackBars(app.p, vt), vt.startBar + 1) }, (_, i) => h('option', { value: i, selected: i === vt.startBar }, `${i + 1}. ölçüden`)));
   const pitch = knob({ label: 'Perde', value: vt.pitch, min: -12, max: 12, def: 0, step: 1, color: '#a6e83a', fmt: (v) => (v > 0 ? '+' : '') + v, title: 'Yarım ton', onInput: (v) => { vt.pitch = v; autosave(app.p); app.voice?.refreshMonitor(); } });
   B.mic.replaceChildren(
     h('div', { class: 'mictop' }, recBtn,
@@ -2118,7 +2199,7 @@ async function exportWav() {
 }
 async function exportVoice() {
   const p = JSON.parse(JSON.stringify(app.p));
-  for (const t of p.tracks) { t.mute = t.kind !== 'voice'; t.solo = false; }
+  for (const t of p.tracks) { t.mute = t.kind !== 'voice'; t.solo = false; t.own = null; }
   p.bars = Math.max(1, Math.ceil(app.vtrack().startBar + app.takeSteps() / 16));
   try {
     const buf = await renderSong(p, app.voice.take);
@@ -2443,7 +2524,7 @@ function partOf(groups) {
 // third down stays in key). With the mouse elsewhere it goes to `fallback` at its own pitch.
 // A part from one channel goes into the channel you're on.
 function placePart(part, fallback) {
-  const total = app.p.bars * 16, spot = roll.mouseSpot();
+  const total = app.bars * 16, spot = roll.mouseSpot();
   const at = spot ? spot.step : fallback;
   if (at == null || at >= total) { toast('Şarkının sonuna sığmıyor'); return; }
   const first = part.reduce((f, c) => (c.s < f.s || (c.s === f.s && c.p > f.p) ? c : f));
@@ -2484,9 +2565,8 @@ function repeatSel() {
   const span = Math.ceil((b - a) / 4) * 4, need = Math.ceil((a + 2 * span) / 16);
   if (need > MAX_BARS) { toast(`Şarkı en çok ${MAX_BARS} ölçü olabilir, sığmıyor`); return; }
   placeNotes(groups.map(([t, ns]) => [t, ns.map((n) => ({ ...n, s: n.s + span }))]));
-  if (need > app.p.bars) {
-    while (app.p.chords.length < need) app.p.chords.push(null);
-    app.p.bars = need;
+  if (need > app.bars) {
+    putBars(need);
     app.transport?.invalidate();
     autosave(app.p);
     renderBars();
@@ -2500,7 +2580,7 @@ let nudging = false;
 function nudgeSel(e) {
   const groups = selByTrack();
   if (!groups.length) return;
-  const all = groups.flatMap(([, ns]) => ns), total = app.p.bars * 16;
+  const all = groups.flatMap(([, ns]) => ns), total = app.bars * 16;
   const dir = e.code === 'ArrowRight' || e.code === 'ArrowUp' ? 1 : -1;
   const edit = () => { if (!(e.repeat && nudging)) app.beginEdit(); nudging = true; };
   if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') {

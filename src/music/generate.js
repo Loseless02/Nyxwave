@@ -1,4 +1,5 @@
 import { resolveChord, SCALES, mod12, inScale } from './theory.js';
+import { trackBars } from '../audio/transport.js';
 
 // Degrees are 0-based scale degrees (0 = i/I).
 export const PROGRESSIONS = [
@@ -22,8 +23,11 @@ const DRUMS = {
   fast: { kick: [0, 4, 8, 12], snare: [4, 12], hat: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], open: [14] },
 };
 
+// Bars to write: as many as the longest channel plays.
+const fillBars = (p) => Math.max(...p.tracks.map((t) => trackBars(p, t)));
+
 export function applyProgression(project, degs) {
-  project.chords = Array.from({ length: project.bars }, (_, i) => ({ deg: degs[i % degs.length] }));
+  project.chords = Array.from({ length: fillBars(project) }, (_, i) => ({ deg: degs[i % degs.length] }));
 }
 
 export function randomProgression() {
@@ -73,7 +77,7 @@ export function autoFill(project, style, onlyBar = null) {
     for (const t of [pad, bass, arp]) t.notes = t.notes.filter((n) => n.s < a || n.s >= z);
   }
   let prev = null;
-  for (let b = 0; b < project.bars; b++) {
+  for (let b = 0, bars = fillBars(project); b < bars; b++) {
     const ch = resolveChord(project, project.chords[b]);
     if (!ch) { prev = null; continue; }
     const s0 = b * 16;
@@ -99,6 +103,7 @@ export function autoFill(project, style, onlyBar = null) {
       arp.notes.push({ s: s0 + i, l: stepLen, p: seq[k % seq.length], v: i % 4 === 0 ? 0.75 : 0.55 });
     }
   }
+  if (onlyBar == null) for (const t of [pad, bass, arp]) t.notes = t.notes.filter((n) => n.s < trackBars(project, t) * 16);
   // the drum grid is Melodi's beat; in Şarkı mode the drums are beat clips, left as they are
   if (onlyBar == null && project.mode !== 'song') setDrumStyle(drums, style);
 }
@@ -136,7 +141,8 @@ export function melodyIdea(project) {
   const contour = Array.from({ length: 8 }, () => Math.floor(Math.random() * 5) - 2);
   lead.notes = [];
   let pitch = 72 + key % 12;
-  for (let b = 0; b < project.bars; b++) {
+  const bars = trackBars(project, lead);
+  for (let b = 0; b < bars; b++) {
     const ch = resolveChord(project, project.chords[b]);
     const chordPcs = ch ? ch.ints.map((i) => mod12(ch.root + i)) : steps.map((s) => mod12(key + s));
     const scalePcs = steps.map((s) => mod12(key + s));
@@ -145,7 +151,7 @@ export function melodyIdea(project) {
       const strong = s % 4 === 0;
       const target = pitch + contour[(i + (b % 2) * 3) % contour.length] * 2;
       let p = near(target, strong ? chordPcs : scalePcs);
-      if (b === project.bars - 1 && i === rhythm.length - 1) p = near(pitch, [mod12(key)]);
+      if (b === bars - 1 && i === rhythm.length - 1) p = near(pitch, [mod12(key)]);
       if (!inScale(p, key, scale)) p = near(p, scalePcs);
       lead.notes.push({ s: b * 16 + s, l, p, v: strong ? 0.85 : 0.72 });
       pitch = p;
